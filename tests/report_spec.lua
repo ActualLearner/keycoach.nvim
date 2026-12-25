@@ -70,7 +70,7 @@ h.describe("weekly report", function()
     )
     local joined = table.concat(lines, "\n")
 
-    h.truthy(joined:find("Applied mappings: 2 (1 still in regular use)", 1, true))
+    h.truthy(joined:find("Accepted recommendations: 2 (1 adopted)", 1, true))
     h.truthy(joined:find("Excluded patterns: 1", 1, true))
   end)
 
@@ -79,6 +79,6 @@ h.describe("weekly report", function()
     local joined = table.concat(lines, "\n")
 
     h.truthy(joined:find("nothing observed yet", 1, true))
-    h.truthy(joined:find("Applied mappings: 0", 1, true))
+    h.truthy(joined:find("Accepted recommendations: 0", 1, true))
   end)
 end)

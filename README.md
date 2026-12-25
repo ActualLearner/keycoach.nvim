@@ -8,20 +8,20 @@ Local-first workflow coaching for Neovim.
 
 ![KeyCoach demo: quiet observation, recommendation card, one-keystroke apply](assets/demo.gif)
 
-Type the same long commands day after day — `:Telescope find_files`, `:b#`, `:nohl` — and never
-build the muscle memory for a faster way? KeyCoach quietly watches how you edit, notices what you
+Type `:nohlsearch` or `:bprevious` day after day and never build the muscle
+memory for a faster way? KeyCoach quietly watches how you edit, notices what you
 repeat, and suggests a keymapping that fits your setup: one you already have but keep forgetting,
 or a conflict-free new one, applied with a single keystroke.
 
-Everything runs on your machine. KeyCoach never sees inserted text, search or command arguments,
-or file contents — only that you pressed keys in normal mode or ran a command. It stays quiet
-while you work and shows only patterns with evidence across multiple sessions.
+Everything runs on your machine. KeyCoach discards content-bearing input
+and shows only patterns with evidence across multiple sessions.
 
 ## What it does
 
 - Finds frequently invoked commands and actions that already have a mapping.
 - Proposes mappings for high-frequency actions that do not have one.
-- Recognizes stable repeated action sequences and verbose native motions.
+- Recognizes repeated action pairs and verbose native motions. Sequence
+  suggestions are informational, not automatically installed.
 - Checks global, mode-specific, plugin, and loaded buffer-local mappings before
   proposing a key.
 - Learns leader and prefix conventions from the effective mapping inventory.
@@ -38,25 +38,26 @@ runtime dependencies.
 | Watches what you actually use | ✅ across sessions | ✅ key repeats | ❌ | ❌ |
 | Suggests new mappings for your habits | ✅ conflict-free | ❌ (blocks + hints) | ❌ (browses existing) | ❌ (shows motions live) |
 | Reminds you of mappings you forgot | ✅ | ❌ | ❌ | ❌ |
-| Persists evidence over time | ✅ 30-day window | ✅ local log | ❌ | ❌ |
+| Persists evidence over time | ✅ 30 days of detail plus aggregates | ✅ local log | ❌ | ❌ |
 | Works offline, fully local | ✅ | ✅ | ✅ | ✅ |
 | Never blocks your keys | ✅ pull-first dashboard | ⚠️ blocks repeats | ✅ | ✅ |
 
 ## Privacy
 
-All analysis happens locally. KeyCoach never persists inserted text, command or
-search arguments, clipboard data, file contents, paths, or project names.
-Nothing is ever sent anywhere — there is no account, no cloud, no telemetry
-endpoint.
+All analysis happens locally. Observations never contain inserted text, command
+or search arguments, register contents, file contents, paths, or project names.
+There is no account, cloud service, or telemetry endpoint.
 
-Exact keys are eligible for observation only in Normal, Visual, Select, and
-Operator-pending modes. Content-bearing modes are reduced immediately to safe
-action categories and counts. See [the product specification](docs/product-spec.md)
-for the complete boundary.
+KeyCoach can record exact Normal, Visual and Operator-pending keys. It skips
+Select-mode replacement input. Content-bearing modes yield categories rather
+than text. Commands with arguments or a bang do not count toward shortcut
+suggestions. The weekly report can still show the command name, but KeyCoach
+discards the arguments. For example, `:write` counts and `:write!` does not.
 
-Everything is stored in one folder, `stdpath("data")/keycoach/` (two JSON
-files). `:KeyCoachClear` deletes all of it in one command; `:KeyCoachPause`
-stops observation immediately.
+Under `stdpath("data")/keycoach/`, `checkpoint.json` holds evidence and
+feedback. `settings.json` holds the tracking preference and mappings file
+location. `:KeyCoachClear` deletes evidence and feedback after confirmation.
+It keeps settings and mappings. `:KeyCoachPause` stops observation immediately.
 
 ## Requirements
 
@@ -73,9 +74,8 @@ distribution or plugin manager.
 { "ActualLearner/keycoach.nvim" }
 ```
 
-That is the whole setup. Tracking starts by default — what KeyCoach
-observes is described in [Privacy](#privacy) below. `:KeyCoachPause`
-stops it at any time, `:KeyCoachClear` deletes everything stored, and
+That is the whole setup. Tracking starts by default, as described in
+[Privacy](#privacy). `:KeyCoachPause` stops it at any time, and
 `:checkhealth keycoach` verifies your setup.
 
 ### packer.nvim
@@ -111,10 +111,10 @@ your config by hand.
 | `:KeyCoachUndo [lhs]` | Comment out a KeyCoach-added mapping (default: the last one) |
 | `:KeyCoachReport` | Weekly digest of observed actions, adopted mappings, exclusions |
 | `:KeyCoachData` | Inspect, export, or manage local data |
-| `:KeyCoachClear` | Delete locally stored observations (keeps consent) |
+| `:KeyCoachClear` | Delete evidence and feedback, keeping settings and mappings |
 
-Run `:checkhealth keycoach` to verify your setup — data directory permissions, mappings
-file writability, and consent status.
+Run `:checkhealth keycoach` to check data directory permissions, mappings
+file writability, and current tracking status.
 
 The dashboard is pull-first: KeyCoach does not interrupt active editing with
 recommendation popups.
@@ -152,7 +152,7 @@ require("keycoach").setup({
 
 ```lua
 require("keycoach").setup({
-  -- Default suggestion; chosen during onboarding when omitted.
+  -- Uses the saved location or this default when omitted.
   mapping_file = vim.fn.stdpath("config") .. "/lua/keycoach_mappings.lua",
 
   -- `nil` tracks by default (honoring a stored refusal); false disables.
@@ -167,15 +167,15 @@ require("keycoach").setup({
 ```
 
 Accepted mappings are appended as readable `vim.keymap.set(...)` statements.
-KeyCoach never rewrites or removes existing configuration.
+Only `:KeyCoachUndo` edits an existing line. It comments out a matching
+KeyCoach statement; restart Neovim to release the key.
 
 ## FAQ
 
 **Is this a keylogger?**
-No. KeyCoach counts what you press in normal-mode editing — it never records
-insert-mode text, search or command arguments, clipboard contents, or file
-contents, in that order and by design. Counts are aggregated per action; the
-order and context of your typing are not stored.
+KeyCoach keeps ordered, timestamped action records, including eligible keys,
+mode, filetype and buffer kind, for 30 days by default. Aggregate evidence
+can last longer. See [Privacy](#privacy) for what it excludes.
 
 **Does it send anything anywhere?**
 No. There is no network code in the plugin. Everything lives in two JSON
@@ -183,25 +183,25 @@ files under `stdpath("data")/keycoach/`.
 
 **How do I turn it off?**
 `:KeyCoachPause` stops observation immediately (evidence is kept);
-`enabled = false` in `setup()` disables it permanently;
-`:KeyCoachClear` deletes everything already stored.
+`enabled = false` in `setup()` starts it disabled;
+`:KeyCoachClear` deletes evidence without stopping tracking.
 
 **Why did a recommendation disappear after I applied it?**
-That is the adoption loop working: once you start using the new mapping
-instead of the old way, the card retires itself. If you go back to the old
-way, it can return.
+Applying hides the card immediately. If the original action continues across
+sessions without the new mapping, the card can return. Once the mapping is
+adopted, the card stays retired.
 
 **Where do applied mappings go?**
 Into one readable Lua file you chose during setup (by default
 `stdpath("config")/lua/keycoach_mappings.lua`), as plain
-`vim.keymap.set(...)` lines. KeyCoach loads that file itself — no config
+`vim.keymap.set(...)` lines. KeyCoach loads that file itself, with no config
 wiring needed. `:KeyCoachUndo` comments out the last one if you change
 your mind.
 
 ## Data controls
 
-Local state is stored beneath `stdpath("data")/keycoach/`. Use
-`:KeyCoachClear` to remove it. Exclusions remain reversible in the dashboard.
+Use `:KeyCoachData` to inspect or export the saved checkpoint, restore an
+exclusion, or delete evidence and feedback.
 
 ## Development
 
@@ -219,17 +219,17 @@ shapes so later editor adapters can reproduce its behavior.
 
 ## Documentation
 
-- [Product specification](docs/product-spec.md) — audience, product loop,
+- [Product specification](docs/product-spec.md): audience, product loop,
   capture boundary, and V1 scope
-- [Recommendation engine design](docs/design/recommendation-engine.md) —
+- [Recommendation engine design](docs/design/recommendation-engine.md):
   engine interface, reliability rationale, and invariants
-- [QA checklist](docs/qa-checklist.md) — the "done enough" bar for the
+- [QA checklist](docs/qa-checklist.md): the "done enough" bar for the
   v1.0.0 release
-- [Architecture decision records](docs/adr/) — why observation is local-only,
+- [Architecture decision records](docs/adr/): why observation is local-only,
   why Neovim comes first, why config writes are append-only, and why the
   engine is one atomic call
-- [Roadmap](docs/roadmap.md) — deferred ideas and future platforms
-- [Domain language](CONTEXT.md) — canonical terminology
+- [Roadmap](docs/roadmap.md): deferred ideas and future platforms
+- [Domain language](CONTEXT.md): canonical terminology
 
 ## License
 

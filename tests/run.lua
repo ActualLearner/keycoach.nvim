@@ -1,4 +1,7 @@
 local root = vim.fn.getcwd()
+local home = vim.fn.tempname()
+vim.env.XDG_DATA_HOME = home .. "/data"
+vim.env.XDG_CONFIG_HOME = home .. "/config"
 
 package.path = table.concat({
   root .. "/?.lua",

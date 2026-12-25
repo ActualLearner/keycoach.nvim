@@ -4,6 +4,123 @@ local h = require("tests.harness")
 local fake_hooks = h.fake_hooks
 
 h.describe("Neovim collector", function()
+  h.it("distinguishes native prefixes and text objects from private arguments", function()
+    local hooks = fake_hooks({ typed_commands_only = true })
+    local actions = {}
+    local handle = collector.start({
+      session = 1,
+      emit = function(observation)
+        table.insert(actions, observation.action_id)
+      end,
+    }, hooks)
+    local function feed(keys, mode)
+      hooks.context_value.mode = mode or "n"
+      for key in keys:gmatch(".") do
+        hooks.key_callback(key, key)
+      end
+    end
+    for _, keys in ipairs({ "gt", "zt", "gf", "zf", "dit", "vat" }) do
+      feed(keys:sub(1, 1))
+      feed(keys:sub(2), ({ dit = "no", vat = "v" })[keys])
+      feed(":")
+      hooks.cmdline_value.line = "redraw"
+      hooks.autocmds.CmdlineLeave()
+      h.eq("command:redraw", actions[#actions], keys .. " swallowed the colon")
+    end
+    actions = {}
+    feed("fx")
+    feed("d")
+    feed("fx", "no")
+    feed('tx"ayyqa@a')
+    feed("mgfx'mtx")
+    handle.stop()
+    h.falsy(vim.tbl_contains(actions, "key:x"))
+    h.falsy(vim.tbl_contains(actions, "key:a"))
+  end)
+
+  h.it("keeps replacement text, register names and search targets out of observations", function()
+    local emitted = {}
+    local handle = collector.start({
+      session = 1,
+      emit = function(observation)
+        table.insert(emitted, observation)
+      end,
+    })
+    vim.cmd("enew!")
+    local keys = 'iXYZ<Esc>0fY"zyw0ghQ<Esc>/J<Esc>:echo "P"<Esc>0dw'
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), "xt", false)
+    handle.stop()
+    vim.cmd("enew!")
+
+    local observed = vim.json.encode(emitted)
+    for _, key in ipairs({ "X", "Y", "Z", "z", "Q", "J", "P" }) do
+      h.falsy(observed:find("key:" .. key, 1, true), "unexpected key: " .. key)
+    end
+    local last = emitted[#emitted]
+    h.eq("operator_pending", last.mode)
+    h.eq("key:w", last.action_id)
+  end)
+
+  h.it("does not count replayed or mapped commands as typed commands", function()
+    local commands = {}
+    local handle = collector.start({
+      session = 1,
+      emit = function(observation)
+        if observation.source == "command" then
+          table.insert(commands, observation.action_id)
+        end
+      end,
+    })
+    vim.keymap.set("n", "gx", ":redraw<CR>")
+    vim.fn.setreg("a", ":redraw\r")
+    vim.api.nvim_feedkeys(":redraw\rgx@a", "xt", false)
+    handle.stop()
+    vim.keymap.del("n", "gx")
+    h.eq({ "command:redraw" }, commands)
+  end)
+
+  h.it("contains errors and nested input without disabling later keys", function()
+    local hooks = fake_hooks()
+    local actions = {}
+    local handle = collector.start({
+      session = 1,
+      emit = function(observation)
+        if observation.lhs == "j" then
+          hooks.key_callback("k", "k")
+          error("observer failure")
+        end
+        table.insert(actions, observation.action_id)
+      end,
+    }, hooks)
+    hooks.key_callback("j", "j")
+    hooks.key_callback("w", "w")
+    handle.stop()
+    h.eq({ "key:w" }, actions)
+  end)
+
+  h.it("never turns arguments, registers or bang into a bare command mapping", function()
+    local hooks = fake_hooks()
+    local emitted = {}
+    local handle = collector.start({
+      session = 1,
+      emit = function(observation)
+        table.insert(emitted, observation)
+      end,
+    }, hooks)
+    for _, line in ipairs({ "edit private", "delete a", "quit!", "write" }) do
+      hooks.cmdline_value.line = line
+      hooks.autocmds.CmdlineLeave()
+    end
+    handle.stop()
+    h.falsy(vim.json.encode(emitted):find("private", 1, true))
+    h.eq(
+      { false, false, false, true },
+      vim.tbl_map(function(item)
+        return item.bindable
+      end, emitted)
+    )
+  end)
+
   h.it("captures typed keys and removes every hook when stopped", function()
     local hooks = h.fake_hooks()
     local emitted = {}

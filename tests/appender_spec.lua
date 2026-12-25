@@ -24,6 +24,61 @@ local function current_inventory(revision, mappings)
 end
 
 h.describe("mapping appender", function()
+  h.it("undo matches only the generated lhs and preserves all other bytes", function()
+    local appender = require("keycoach.appender")
+    local path = temporary_path("mappings.lua")
+    local lhs = 'a"\\b'
+    local added = assert(appender.append(path, {
+      mode = "n",
+      lhs = lhs,
+      rhs = "<Cmd>Example<CR>",
+      opts = { desc = "KeyCoach: command:Example" },
+    }, { expected_revision = "1", current_inventory = current_inventory("1") }))
+    local hand_edited = 'vim.keymap.set("n", "x", "mine", { desc = "KeyCoach: command:Example" })'
+    local file = assert(io.open(path, "ab"))
+    file:write(hand_edited)
+    file:close()
+
+    h.eq(nil, appender.remove(path, "n"))
+    local removed = assert(appender.remove(path))
+    h.eq(added.line, removed.line)
+    h.eq(lhs, removed.lhs)
+    h.eq(removed.commented .. "\n" .. hand_edited, read_file(path))
+  end)
+
+  h.it("quotes multiline values in a single Lua statement", function()
+    local path = temporary_path("mappings.lua")
+    local rhs = 'a"\\\nb'
+    local result = assert(require("keycoach.appender").append(path, {
+      mode = "n",
+      lhs = "gx",
+      rhs = rhs,
+    }, { expected_revision = "1", current_inventory = current_inventory("1") }))
+    h.falsy(result.line:find("\n", 1, true))
+    local args = assert(loadstring("return " .. result.line:match("^vim%.keymap%.set%((.*)%)$")))
+    h.eq(rhs, ({ args() })[3])
+  end)
+
+  h.it("checks conflicts literally when a leader contains percent escapes", function()
+    local result, problem = require("keycoach.appender").append(temporary_path("mappings.lua"), {
+      mode = "n",
+      lhs = "<leader>f",
+      rhs = "<Cmd>Example<CR>",
+    }, {
+      expected_revision = "1",
+      current_inventory = function()
+        return {
+          revision = "1",
+          complete = true,
+          leader = "%1",
+          mappings = { { mode = "n", lhs = "%1ff" } },
+        }
+      end,
+    })
+    h.eq(nil, result)
+    h.eq("mapping_conflict", problem.code)
+  end)
+
   h.it("appends one readable keymap statement to a selected Lua file", function()
     local appender = require("keycoach.appender")
     local path = temporary_path("mappings.lua")

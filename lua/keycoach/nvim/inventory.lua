@@ -54,6 +54,10 @@ local function default_hash(value)
   return vim.fn.sha256(value):sub(1, 16)
 end
 
+function M.description_id(slug, hash)
+  return "mapping:opaque_" .. (hash or default_hash)("description|" .. slug)
+end
+
 local function action_id_for(mapping, mode, lhs, hash)
   if
     type(mapping.action_id) == "string"
@@ -71,7 +75,7 @@ local function action_id_for(mapping, mode, lhs, hash)
   local description = safe_description(mapping.desc)
   local description_slug = description and slug(description) or ""
   if description_slug ~= "" then
-    return "mapping:" .. description_slug
+    return M.description_id(description_slug, hash)
   end
 
   return "mapping:opaque_" .. hash(mode .. "|" .. lhs)
@@ -92,6 +96,9 @@ local function add_mapping(result, seen, raw, mode, buffer, leader, localleader,
     return nil, problem("Neovim returned a malformed mapping")
   end
 
+  if raw.mode == "x" or raw.mode == "s" or raw.mode == "v" then
+    mode = raw.mode
+  end
   local lhs = symbolic_lhs(raw.lhs, leader, localleader)
   local identity = table.concat({ mode, lhs, tostring(buffer) }, "|")
   if seen[identity] then

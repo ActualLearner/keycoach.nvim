@@ -21,7 +21,7 @@ local function exact_context(context)
   end
 
   local mode = context.mode
-  if type(mode) ~= "string" then
+  if type(mode) ~= "string" or mode == "search" then
     return false
   end
 
@@ -42,6 +42,7 @@ end
 local function context_key(context)
   return table.concat({
     context.mode or "",
+    context.buffer or "",
     context.filetype or "",
     context.buffer_kind or "",
     context.plugin_context or "",
@@ -102,6 +103,7 @@ local function neovim_hooks()
   local uv = vim.uv or vim.loop
 
   return {
+    typed_commands_only = true,
     create_namespace = function(name)
       return vim.api.nvim_create_namespace(name)
     end,
@@ -126,6 +128,7 @@ local function neovim_hooks()
       end
 
       return {
+        buffer = buffer,
         mode = vim.api.nvim_get_mode().mode,
         filetype = buffer_options.filetype,
         buffer_kind = buffer_kind,
@@ -158,6 +161,35 @@ local function neovim_hooks()
   }
 end
 
+local function native_prefix(prefix, key, mode)
+  if prefix == "argument" then
+    return nil, true
+  end
+  if prefix then
+    if prefix == "g" and (key == "r" or key == "'" or key == "`") then
+      return "argument"
+    end
+    if prefix == "\23" and key == "g" then
+      return "g"
+    end
+    return nil
+  end
+  local text_object = mode == "operator_pending"
+    or mode:sub(1, 2) == "no" and mode ~= "normal"
+    or mode:sub(1, 1) == "v"
+    or mode == "V"
+    or mode == "\22"
+  if key == "g" or key == "z" or key == "[" or key == "]" or key == "\23" then
+    return key
+  end
+  if text_object and (key == "i" or key == "a") then
+    return key
+  end
+  if key:match([[^[fFtTrm'`"@]$]]) or (key == "q" and vim.fn.reg_recording() == "") then
+    return "argument"
+  end
+end
+
 function M.start(options, hooks)
   options = options or {}
   assert(
@@ -175,7 +207,8 @@ function M.start(options, hooks)
   local ordinal = 0
   local pending_keys = {}
   local pending_context
-  local last_exact_context
+  local command_context
+  local native_pending
   local namespace = hooks.create_namespace("keycoach.collector")
   local group = hooks.create_augroup("KeyCoachCollector")
 
@@ -245,7 +278,7 @@ function M.start(options, hooks)
         category = resolution.category,
         bindable = resolution.bindable ~= false,
         cost = cost,
-        lhs = lhs,
+        lhs = resolution.lhs or lhs,
       }, context)
       return
     end
@@ -254,7 +287,9 @@ function M.start(options, hooks)
   end
 
   local function collect_command()
-    if not active then
+    local origin = command_context
+    command_context = nil
+    if hooks.typed_commands_only and not origin then
       return
     end
 
@@ -285,24 +320,42 @@ function M.start(options, hooks)
       action_id = "command:" .. name,
       source = "command",
       category = "command",
-      bindable = true,
+      bindable = not parsed.bang
+        and not parsed.reg
+        and not parsed.count
+        and not (parsed.args and #parsed.args > 0)
+        and (not parsed.nextcmd or parsed.nextcmd == ""),
       cost = #name + 2,
-    }, last_exact_context or context)
+    }, origin or context)
   end
 
-  hooks.on_key(function(_, typed)
-    if not active or type(typed) ~= "string" or typed == "" then
+  local function collect_input(key, typed)
+    local context = hooks.context()
+    if exact_context(context) then
+      local mode = context.mode
+      if mode == "s" or mode == "S" or mode == "\19" or mode == "select" then
+        native_pending = nil
+        flush_pending()
+        return
+      end
+      local effective = key or typed or ""
+      local private
+      native_pending, private = native_prefix(native_pending, effective, mode)
+      if private then
+        flush_pending()
+        return
+      end
+      command_context = typed == ":" and effective == ":" and context or nil
+    else
+      native_pending = nil
+    end
+    if type(typed) ~= "string" or typed == "" then
       return
     end
 
     local translated = hooks.keytrans(typed)
     if type(translated) ~= "string" or translated == "" then
       return
-    end
-
-    local context = hooks.context()
-    if exact_context(context) then
-      last_exact_context = context
     end
 
     local mouse = mouse_signal(translated)
@@ -313,13 +366,29 @@ function M.start(options, hooks)
     end
 
     collect_key(translated, context)
-  end, namespace)
+  end
+
+  local busy = false
+  local function guarded(callback)
+    return function(...)
+      if not active or busy then
+        return
+      end
+      busy = true
+      local ok = pcall(callback, ...)
+      busy = false
+      if not ok then
+        clear_pending()
+        command_context = nil
+      end
+    end
+  end
+
+  hooks.on_key(guarded(collect_input), namespace)
 
   hooks.create_autocmd("CmdlineLeave", {
     group = group,
-    callback = function()
-      collect_command()
-    end,
+    callback = guarded(collect_command),
   })
 
   local handle = {}
@@ -329,7 +398,7 @@ function M.start(options, hooks)
       return
     end
 
-    flush_pending()
+    pcall(flush_pending)
     active = false
     hooks.on_key(nil, namespace)
     hooks.delete_augroup(group)
