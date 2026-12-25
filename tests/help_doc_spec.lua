@@ -70,6 +70,32 @@ local function builtin_tags()
 end
 
 h.describe("Vim help doc (doc/keycoach.txt)", function()
+  h.it("illustrates shortcuts with trackable commands in README and help", function()
+    local hooks = h.fake_hooks()
+    local commands = {}
+    local handle = require("keycoach.nvim.collector").start({
+      session = 1,
+      emit = function(observation)
+        commands[observation.action_id] = observation.bindable
+      end,
+    }, hooks)
+    for _, name in ipairs({ "nohlsearch", "bprevious" }) do
+      hooks.cmdline_value.line = name
+      hooks.autocmds.CmdlineLeave()
+    end
+    handle.stop()
+    for _, contents in ipairs({
+      table.concat(vim.fn.readfile(root .. "/README.md"), "\n"),
+      read_doc(),
+    }) do
+      local intro = contents:match("^(.-)\n## ") or contents:match("^(.-)CONTENTS")
+      for _, name in ipairs({ "nohlsearch", "bprevious" }) do
+        h.truthy(intro:find(":" .. name, 1, true) and commands["command:" .. name], name)
+      end
+      h.matches("commands with arguments.-do not count", contents:lower():gsub("%s+", " "))
+    end
+  end)
+
   h.it("exists as a regular file", function()
     local stat = vim.uv.fs_stat(DOC_PATH)
     h.truthy(stat, "doc/keycoach.txt should exist")

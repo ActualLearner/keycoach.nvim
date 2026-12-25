@@ -22,13 +22,85 @@ local function remove_quietly(path)
   pcall(uv.fs_unlink, path)
 end
 
-local function atomic_write(path, contents)
+local function ensure_parent(path)
   local parent = parent_directory(path)
   local made_parent, mkdir_result = pcall(vim.fn.mkdir, parent, "p")
   if not made_parent or mkdir_result == 0 and not uv.fs_stat(parent) then
     return nil, problem("write_failed", "could not create checkpoint directory", path)
   end
+  return true
+end
 
+local function release(lock, owner)
+  if uv.fs_rmdir(lock .. "/" .. owner) then
+    uv.fs_rmdir(lock)
+  end
+end
+
+local function reclaim(lock)
+  local entries = uv.fs_scandir(lock)
+  local owner = entries and uv.fs_scandir_next(entries)
+  local stat = uv.fs_lstat(lock)
+  local seconds, micros = uv.gettimeofday()
+  if not stat or seconds + micros / 1e6 - stat.mtime.sec - stat.mtime.nsec / 1e9 <= 10 then
+    return
+  end
+  if stat.type == "file" then
+    remove_quietly(lock)
+  elseif stat.type == "directory" then
+    if owner and owner:match("^owner%.") then
+      release(lock, owner)
+    elseif not owner then
+      uv.fs_rmdir(lock)
+    end
+  end
+end
+
+local function acquire(lock)
+  -- Publish a nonempty directory atomically. A delayed reaper can only remove
+  -- the owner it saw, never a replacement or another writer's nonempty lock.
+  local staging = uv.fs_mkdtemp(lock .. ".XXXXXX")
+  if not staging then
+    return nil
+  end
+  local owner = "owner." .. uv.os_getpid() .. "." .. staging:sub(-6)
+  if not uv.fs_mkdir(staging .. "/" .. owner, 448) then
+    uv.fs_rmdir(staging)
+    return nil
+  end
+  if not uv.fs_rename(staging, lock) then
+    reclaim(lock)
+    if not uv.fs_rename(staging, lock) then
+      release(staging, owner)
+      return nil
+    end
+  end
+  return owner
+end
+
+function M.with_lock(path, callback)
+  local ok, parent_problem = ensure_parent(path)
+  if not ok then
+    return nil, parent_problem
+  end
+  local lock = path .. ".lock"
+  local owner = acquire(lock)
+  if not owner then
+    return nil, problem("lock_failed", "could not lock the checkpoint for writing", path)
+  end
+  local called, result, failure = pcall(callback)
+  release(lock, owner)
+  if not called then
+    return nil, problem("update_failed", "could not update the checkpoint", path)
+  end
+  return result, failure
+end
+
+local function atomic_write(path, contents)
+  local ok, parent_problem = ensure_parent(path)
+  if not ok then
+    return nil, parent_problem
+  end
   local temporary = string.format("%s.tmp.%s.%s", path, uv.os_getpid(), uv.hrtime())
   local file, open_message = io.open(temporary, "wb")
   if not file then

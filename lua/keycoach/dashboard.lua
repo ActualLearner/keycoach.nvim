@@ -6,16 +6,17 @@ local HEADER_LINES = 4
 local RECOMMENDATION_STRIDE = 3
 
 local function dimensions()
-  local available_width = math.max(20, vim.o.columns - 4)
-  local available_height = math.max(8, vim.o.lines - vim.o.cmdheight - 4)
+  local available_width = math.max(1, vim.o.columns - 4)
+  local available_height = math.max(1, vim.o.lines - vim.o.cmdheight - 4)
   local width = math.min(84, available_width)
   local height = math.min(24, available_height)
 
   return {
+    relative = "editor",
     width = width,
     height = height,
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-    row = math.max(0, math.floor((vim.o.lines - vim.o.cmdheight - height) / 2)),
+    col = math.max(0, math.floor((vim.o.columns - width - 2) / 2)),
+    row = math.max(0, math.floor((vim.o.lines - vim.o.cmdheight - height - 2) / 2)),
   }
 end
 
@@ -26,18 +27,18 @@ local function tracking_label(tracking)
   if tracking == "paused" then
     return "Tracking paused"
   end
-  if tracking == "pending" then
-    return "Setup pending"
-  end
   return "Tracking disabled"
 end
 
-local function recommendation_action_label(recommendation)
+local function recommendation_action_label(recommendation, label)
+  if recommendation.workflow and recommendation.workflow.actions then
+    return table.concat(vim.tbl_map(label, recommendation.workflow.actions), " then ")
+  end
   if recommendation.action_id then
-    return recommendation.action_id
+    return label(recommendation.action_id)
   end
   if recommendation.mapping and recommendation.mapping.action_id then
-    return recommendation.mapping.action_id
+    return label(recommendation.mapping.action_id)
   end
   if recommendation.native_action then
     return recommendation.native_action.keys
@@ -45,7 +46,7 @@ local function recommendation_action_label(recommendation)
   return "repeated pattern"
 end
 
-local function recommendation_lines(recommendations)
+local function recommendation_lines(recommendations, label)
   local lines = {}
   for index, recommendation in ipairs(recommendations) do
     local evidence = recommendation.evidence
@@ -54,7 +55,7 @@ local function recommendation_lines(recommendations)
       lines,
       string.format(
         "   %s · %s",
-        recommendation_action_label(recommendation),
+        recommendation_action_label(recommendation, label),
         format.evidence_summary(evidence)
       )
     )
@@ -77,7 +78,8 @@ local function render(buffer, model)
     table.insert(lines, "")
     table.insert(lines, "  KeyCoach recommends only patterns seen across several sessions.")
   else
-    for _, line in ipairs(recommendation_lines(recommendations)) do
+    local label = model.action_label or format.action_label
+    for _, line in ipairs(recommendation_lines(recommendations, label)) do
       table.insert(lines, line)
     end
   end
@@ -123,18 +125,30 @@ end
 function M.open(model)
   model = model or {}
   model.namespace = vim.api.nvim_create_namespace("keycoach-dashboard")
-  local size = dimensions()
   local buffer = vim.api.nvim_create_buf(false, true)
-  local window = vim.api.nvim_open_win(buffer, true, {
-    relative = "editor",
-    style = "minimal",
-    border = "rounded",
-    width = size.width,
-    height = size.height,
-    col = size.col,
-    row = size.row,
-    title = " KeyCoach ",
-    title_pos = "center",
+  local window = vim.api.nvim_open_win(
+    buffer,
+    true,
+    vim.tbl_extend("force", dimensions(), {
+      style = "minimal",
+      border = "rounded",
+      title = " KeyCoach ",
+      title_pos = "center",
+    })
+  )
+  local resize = vim.api.nvim_create_autocmd("VimResized", {
+    callback = function()
+      if vim.api.nvim_win_is_valid(window) then
+        vim.api.nvim_win_set_config(window, dimensions())
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = buffer,
+    once = true,
+    callback = function()
+      vim.api.nvim_del_autocmd(resize)
+    end,
   })
 
   vim.api.nvim_set_option_value("bufhidden", "wipe", { buf = buffer })
@@ -157,7 +171,9 @@ function M.open(model)
   end
 
   model.render = function()
-    render(buffer, model)
+    if vim.api.nvim_buf_is_valid(buffer) then
+      render(buffer, model)
+    end
   end
 
   vim.keymap.set("n", "q", close, { buffer = buffer, nowait = true, silent = true })

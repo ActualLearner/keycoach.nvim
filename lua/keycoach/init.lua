@@ -1,10 +1,4 @@
-local engine = require("keycoach.engine")
-local store = require("keycoach.store")
-local appender = require("keycoach.appender")
-local dashboard = require("keycoach.dashboard")
-local format = require("keycoach.format")
-local inventory_module = require("keycoach.nvim.inventory")
-local report = require("keycoach.report")
+local store
 
 local uv = vim.uv or vim.loop
 
@@ -12,7 +6,6 @@ local M = {}
 
 local active_timer
 local collector_emit
-local start_tracking
 
 local DEFAULT_RETENTION_DAYS = 30
 local DEFAULT_SESSION_IDLE_MINUTES = 30
@@ -31,7 +24,6 @@ local state = {
   pending = {},
   collector = nil,
   session = 0,
-  session_initialized = false,
   consent = false,
   mapping_file = nil,
   data_dir = nil,
@@ -42,7 +34,8 @@ local state = {
   now_fn = nil,
   wall_anchor_ms = 0,
   wall_anchor_hrtime = 0,
-  inventory = nil,
+  mapping_index = {},
+  mapping_labels = {},
   active_model = nil,
 }
 
@@ -51,14 +44,25 @@ local function monotonic_ms()
 end
 
 local function now_ms()
-  if state.now_fn then
-    return state.now_fn()
-  end
-  local now = state.wall_anchor_ms + (monotonic_ms() - state.wall_anchor_hrtime)
+  local now = state.now_fn and state.now_fn()
+    or state.wall_anchor_ms + (monotonic_ms() - state.wall_anchor_hrtime)
   if state.checkpoint and state.checkpoint.last_now_ms then
     now = math.max(now, state.checkpoint.last_now_ms)
   end
   return now
+end
+
+local function mapping_path()
+  return vim.fn.fnamemodify(state.mapping_file, ":~")
+end
+
+local function mapping_error(message)
+  local path = state.mapping_file
+  local text = tostring(message)
+  if text:sub(1, #path) == path then
+    return mapping_path() .. text:sub(#path + 1)
+  end
+  return mapping_path() .. ": " .. text
 end
 
 local function load_mapping_file()
@@ -71,7 +75,7 @@ local function load_mapping_file()
   local ok, load_error = pcall(dofile, state.mapping_file)
   if not ok then
     vim.notify(
-      "KeyCoach could not load " .. state.mapping_file .. ": " .. tostring(load_error),
+      "KeyCoach could not load " .. mapping_error(load_error),
       vim.log.levels.WARN,
       { title = "KeyCoach" }
     )
@@ -99,7 +103,7 @@ local function warn_mapping_file_problems(path)
   if #problems > 0 then
     vim.notify(
       "KeyCoach mappings file ("
-        .. path
+        .. mapping_path()
         .. ") "
         .. table.concat(problems, "; ")
         .. ". Applying recommendations will fail until this is fixed.",
@@ -111,10 +115,31 @@ end
 
 local function load_settings()
   local settings, problem = store.load(state.settings_path)
-  if problem or type(settings) ~= "table" then
-    return {}
+  if problem then
+    vim.notify("KeyCoach could not read settings. Tracking is disabled.", vim.log.levels.WARN)
+    return { consent = false }
   end
-  return settings
+  return settings or {}
+end
+
+local function load_checkpoint()
+  local checkpoint, problem = store.load(state.state_path)
+  if checkpoint then
+    local engine = require("keycoach.engine")
+    problem = engine.validate_checkpoint(checkpoint)
+    if problem then
+      return nil, problem
+    end
+    local migrated = pcall(
+      engine.migrate_mapping_ids,
+      checkpoint,
+      require("keycoach.nvim.inventory").description_id
+    )
+    if not migrated then
+      return nil, { code = "invalid_checkpoint", message = "Invalid mapping evidence" }
+    end
+  end
+  return checkpoint, problem
 end
 
 local function save_settings()
@@ -124,18 +149,9 @@ local function save_settings()
   })
 end
 
-local function current_session()
+local function next_session()
   local checkpoint_session = state.checkpoint and state.checkpoint.last_session or 0
-  if
-    state.session_initialized
-    and state.last_observation_ms
-    and (now_ms() - state.last_observation_ms) <= state.session_idle_ms
-    and state.session > checkpoint_session
-  then
-    return state.session
-  end
-  state.session_initialized = true
-  state.session = math.max(state.session or 0, checkpoint_session) + 1
+  state.session = math.max(state.session, checkpoint_session) + 1
   return state.session
 end
 
@@ -146,15 +162,7 @@ local function snapshot_inventory()
   then
     return state.options.inventory.snapshot()
   end
-  return inventory_module.snapshot()
-end
-
-local function refresh_inventory()
-  local inventory, problem = snapshot_inventory()
-  if not problem then
-    state.inventory = inventory
-  end
-  return inventory, problem
+  return require("keycoach.nvim.inventory").snapshot()
 end
 
 local function expand_leader(lhs)
@@ -170,6 +178,9 @@ local function expand_leader(lhs)
 end
 
 local function canonical_lhs(lhs)
+  if not lhs:find("<", 1, true) then
+    return lhs
+  end
   local ok, result = pcall(vim.api.nvim_replace_termcodes, expand_leader(lhs), true, true, true)
   return ok and result or expand_leader(lhs)
 end
@@ -178,78 +189,64 @@ local function inventory_mode_for(raw_mode)
   if type(raw_mode) ~= "string" then
     return nil
   end
-  if raw_mode == "no" or raw_mode:sub(1, 2) == "no" then
+  if raw_mode == "operator_pending" or (raw_mode ~= "normal" and raw_mode:sub(1, 2) == "no") then
     return "o"
   end
   local first = raw_mode:sub(1, 1)
   if first == "n" then
     return "n"
   end
-  if first == "v" then
-    return "v"
+  if first == "v" or first == "V" or first == "\22" then
+    return "x"
   end
-  if first == "s" then
+  if first == "s" or first == "S" or first == "\19" then
     return "s"
   end
   return nil
 end
 
-local function mapping_mode_overlaps(left, right)
-  if left == right then
-    return true
+local function index_mappings(snapshot)
+  local index = { [false] = {} }
+  state.mapping_labels = {}
+  local pending = { pending = true }
+  for _, mapping in ipairs(snapshot and snapshot.mappings or {}) do
+    if mapping.action_id:match("^mapping:") then
+      state.mapping_labels[mapping.action_id] = mapping.desc or ("Mapping " .. mapping.lhs)
+    end
+    local buffer = mapping.buffer or false
+    local entries = index[buffer] or {}
+    index[buffer] = entries
+    local target = canonical_lhs(mapping.lhs)
+    local modes = mapping.mode == "v" and "xs" or mapping.mode
+    for mode in modes:gmatch(".") do
+      for length = 1, #target - 1 do
+        local prefix = mode .. target:sub(1, length)
+        entries[prefix] = entries[prefix] or pending
+      end
+      entries[mode .. target] = {
+        lhs = mapping.lhs,
+        action_id = mapping.action_id,
+        category = "command",
+        bindable = true,
+      }
+    end
   end
-  return left == "v" and (right == "x" or right == "s")
-    or right == "v" and (left == "x" or left == "s")
+  state.mapping_index = index
 end
 
 local function resolve_mapping(lhs, context)
-  local snapshot = state.inventory
-  if type(snapshot) ~= "table" or type(snapshot.mappings) ~= "table" then
-    return nil
+  local mode = inventory_mode_for(context.mode)
+  if mode then
+    local key = mode .. canonical_lhs(lhs)
+    local locals = state.mapping_index[context.buffer]
+    return locals and locals[key] or state.mapping_index[false][key]
   end
-
-  local mode = inventory_mode_for(context and context.mode)
-  if not mode then
-    return nil
-  end
-
-  local typed = canonical_lhs(lhs)
-  if typed == "" then
-    return nil
-  end
-
-  local exact
-  local pending = false
-  for _, mapping in ipairs(snapshot.mappings) do
-    if type(mapping.lhs) == "string" and mapping_mode_overlaps(mapping.mode, mode) then
-      local target = canonical_lhs(mapping.lhs)
-      if target == typed then
-        if not exact or #mapping.lhs > #exact.lhs then
-          exact = mapping
-        end
-      elseif target:sub(1, #typed) == typed and #target > #typed then
-        pending = true
-      end
-    end
-  end
-
-  if exact then
-    return {
-      action_id = exact.action_id,
-      category = "command",
-      bindable = true,
-    }
-  end
-  if pending then
-    return { pending = true }
-  end
-  return nil
 end
 
 local function record_feedback(kind, pattern_id, lhs)
   state.feedback_seq = state.feedback_seq + 1
   table.insert(state.feedback, {
-    id = string.format("f%d:%d", state.session or 0, state.feedback_seq),
+    id = string.format("f%d:%d:%d", state.session, uv.hrtime(), state.feedback_seq),
     at_ms = now_ms(),
     kind = kind,
     pattern_id = pattern_id,
@@ -266,18 +263,20 @@ end
 
 local function start_tracking()
   stop_tracking()
-  refresh_inventory()
 
   local collector_module = state.options.collector or require("keycoach.nvim.collector")
   local collector_options = {
-    session = current_session(),
+    session = next_session(),
     emit = collector_emit,
     now_ms = now_ms,
   }
   if state.options.resolve_mapping ~= false then
+    index_mappings(snapshot_inventory())
     collector_options.resolve_mapping = resolve_mapping
   end
 
+  state.collector_options = collector_options
+  state.last_observation_ms = nil
   local ok, handle = pcall(collector_module.start, collector_options)
   if ok and handle then
     state.collector = handle
@@ -299,12 +298,9 @@ collector_emit = function(observation)
     and at_ms
     and at_ms - state.last_observation_ms > state.session_idle_ms
   then
-    start_tracking()
-    state.last_observation_ms = at_ms
-    if #state.pending < state.max_pending then
-      table.insert(state.pending, observation)
-    end
-    return
+    state.collector_options.session = next_session()
+    observation.session = state.session
+    observation.id = state.session .. ":" .. observation.ordinal
   end
   if at_ms then
     state.last_observation_ms = at_ms
@@ -313,6 +309,49 @@ collector_emit = function(observation)
   if #state.pending < state.max_pending then
     table.insert(state.pending, observation)
   end
+end
+
+local function persist_cycle(now, inventory)
+  local latest, load_problem = load_checkpoint()
+  if load_problem then
+    return nil, load_problem
+  end
+
+  -- Another editor may have claimed the same new Session since our last flush.
+  local previous_session = state.checkpoint and state.checkpoint.last_session or 0
+  local offset = math.max(0, (latest and latest.last_session or 0) - previous_session)
+  local floor_ms = latest and latest.last_now_ms or 0
+  local observations = state.pending
+  if offset > 0 or floor_ms > (state.checkpoint and state.checkpoint.last_now_ms or 0) then
+    observations = vim.deepcopy(observations)
+    for _, observation in ipairs(observations) do
+      if observation.session > previous_session then
+        observation.session = observation.session + offset
+        observation.id = observation.session .. ":" .. observation.ordinal
+      end
+      observation.at_ms = math.max(observation.at_ms, floor_ms)
+    end
+  end
+
+  local transition, problem = require("keycoach.engine").advance(latest, {
+    now_ms = math.max(now, floor_ms),
+    observations = observations,
+    feedback = state.feedback,
+    inventory = inventory,
+    retention_days = state.retention_days,
+  })
+  if problem then
+    return nil, problem
+  end
+  local saved, save_problem = store.save(state.state_path, transition.checkpoint)
+  if not saved then
+    return nil, save_problem
+  end
+  if offset > 0 and state.session > previous_session then
+    state.session = state.session + offset
+    state.collector_options.session = state.session
+  end
+  return transition
 end
 
 function M.flush(force)
@@ -325,37 +364,21 @@ function M.flush(force)
     return nil, { code = "too_soon", message = "cycle spacing has not elapsed" }
   end
 
-  local observations = state.pending
-  local feedback = state.feedback
-  state.pending = {}
-  state.feedback = {}
-
   local inventory, inventory_problem = snapshot_inventory()
   if inventory_problem then
-    state.pending = observations
-    state.feedback = feedback
     return nil, inventory_problem
   end
-  state.inventory = inventory
+  index_mappings(inventory)
 
-  local transition, problem = engine.advance(state.checkpoint, {
-    now_ms = now,
-    observations = observations,
-    feedback = feedback,
-    inventory = inventory,
-    retention_days = state.options.retention_days or DEFAULT_RETENTION_DAYS,
-  })
+  local transition, problem = store.with_lock(state.state_path, function()
+    return persist_cycle(now, inventory)
+  end)
   if problem then
-    state.pending = observations
-    state.feedback = feedback
     return nil, problem
   end
 
-  local saved, save_problem = store.save(state.state_path, transition.checkpoint)
-  if save_problem then
-    return nil, save_problem
-  end
-
+  state.pending = {}
+  state.feedback = {}
   state.checkpoint = transition.checkpoint
   state.last_cycle_ms = now
   state.recommendations = transition.recommendations
@@ -377,6 +400,7 @@ end
 local function stop_failsafe_timer()
   if active_timer then
     pcall(active_timer.stop, active_timer)
+    active_timer:close()
     active_timer = nil
   end
 end
@@ -427,7 +451,7 @@ local function register_commands()
       callback = function()
         return M.open()
       end,
-      description = "Open KeyCoach recommendations or start first-run setup",
+      description = "Open KeyCoach recommendations",
     },
     KeyCoachClear = {
       callback = function()
@@ -438,9 +462,8 @@ local function register_commands()
     KeyCoachEnable = {
       callback = function()
         M.enable()
-        notify_status()
       end,
-      description = "Complete setup and enable KeyCoach tracking",
+      description = "Enable KeyCoach tracking",
     },
     KeyCoachMappings = {
       callback = function()
@@ -471,16 +494,14 @@ local function register_commands()
         local result, undo_problem = M.undo(options.args)
         if undo_problem then
           vim.notify(
-            "KeyCoach: " .. tostring(undo_problem.message or undo_problem.code),
+            "KeyCoach could not undo the mapping in " .. mapping_error(undo_problem.message),
             vim.log.levels.WARN,
             { title = "KeyCoach" }
           )
           return
         end
         vim.notify(
-          "Commented out:\n"
-            .. result.line
-            .. "\nRestart Neovim or re-source your config to release the key.",
+          "Commented out:\n" .. result.line .. "\nRestart Neovim to release the key.",
           vim.log.levels.INFO,
           { title = "KeyCoach" }
         )
@@ -564,7 +585,7 @@ local function apply_mapping_candidate(recommendation, options)
     return nil,
       {
         code = "no_mapping_file",
-        message = "No mappings file configured. Run :KeyCoach to set one.",
+        message = "Set mapping_file in KeyCoach setup().",
       }
   end
 
@@ -584,11 +605,7 @@ local function apply_mapping_candidate(recommendation, options)
   if not options.confirmed then
     local ok, choice = pcall(
       vim.fn.confirm,
-      string.format(
-        "Append %s to %s?",
-        keymap_set_line(candidate),
-        vim.fn.fnamemodify(state.mapping_file, ":~")
-      ),
+      string.format("Append %s to %s?", keymap_set_line(candidate), mapping_path()),
       "&Yes\n&No"
     )
     if not ok or choice ~= 1 then
@@ -601,7 +618,7 @@ local function apply_mapping_candidate(recommendation, options)
     return nil, snapshot_problem
   end
 
-  local result, problem = appender.append(state.mapping_file, candidate, {
+  local result, problem = require("keycoach.appender").append(state.mapping_file, candidate, {
     expected_revision = recommendation.inventory_revision,
     current_inventory = function()
       return appender_inventory(snapshot)
@@ -616,9 +633,16 @@ local function apply_mapping_candidate(recommendation, options)
     return nil, problem
   end
 
+  local active = pcall(vim.keymap.set, candidate.mode, candidate.lhs, candidate.rhs, candidate.opts)
   record_feedback("accepted", recommendation.pattern_id, target.lhs)
   M.flush(true)
-  load_mapping_file()
+  if not active then
+    return nil,
+      {
+        code = "activation_failed",
+        message = "Mapping appended but not active. Check :KeyCoachMappings.",
+      }
+  end
   vim.notify("Appended and active: " .. result.line, vim.log.levels.INFO, { title = "KeyCoach" })
   return { applied = true, line = result.line }, nil
 end
@@ -646,7 +670,11 @@ local function handle_menu_action(action, recommendation)
   if action == "why" then
     local evidence = recommendation.evidence
     vim.notify(
-      string.format("%s · %s", recommendation.pattern_id, format.evidence_summary(evidence)),
+      string.format(
+        "%s · %s",
+        recommendation.pattern_id,
+        require("keycoach.format").evidence_summary(evidence)
+      ),
       vim.log.levels.INFO,
       { title = "KeyCoach" }
     )
@@ -688,7 +716,7 @@ local function menu_for(recommendation)
   end
 
   vim.ui.select(labels, {
-    prompt = "KeyCoach: " .. format.recommendation_title(recommendation),
+    prompt = "KeyCoach: " .. require("keycoach.format").recommendation_title(recommendation),
   }, function(choice)
     if not choice then
       return
@@ -704,37 +732,33 @@ end
 
 function M.data_inspect()
   local buffer = vim.api.nvim_create_buf(false, true)
-  local contents = format.pretty_json(state.checkpoint or {})
+  local contents = require("keycoach.format").pretty_json(state.checkpoint or {})
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, vim.split(contents, "\n", { plain = true }))
   vim.api.nvim_set_option_value("buftype", "nofile", { buf = buffer })
   vim.api.nvim_set_option_value("bufhidden", "wipe", { buf = buffer })
   vim.api.nvim_set_option_value("modifiable", false, { buf = buffer })
   vim.api.nvim_set_option_value("filetype", "json", { buf = buffer })
-  local window = vim.api.nvim_win_set_buf(0, buffer)
-  vim.keymap.set("n", "q", function()
-    if vim.api.nvim_win_is_valid(window) then
-      vim.api.nvim_win_close(window, true)
-    end
-  end, { buffer = buffer, nowait = true, silent = true })
-  vim.keymap.set("n", "<Esc>", function()
-    if vim.api.nvim_win_is_valid(window) then
-      vim.api.nvim_win_close(window, true)
-    end
-  end, { buffer = buffer, nowait = true, silent = true })
+  vim.api.nvim_win_set_buf(0, buffer)
+  local function close()
+    vim.api.nvim_buf_delete(buffer, { force = true })
+  end
+  vim.keymap.set("n", "q", close, { buffer = buffer, nowait = true, silent = true })
+  vim.keymap.set("n", "<Esc>", close, { buffer = buffer, nowait = true, silent = true })
 end
 
 local function write_export(path)
-  local json, problem = store.export(state.state_path)
-  if problem then
+  local checkpoint, problem = load_checkpoint()
+  if not checkpoint then
     vim.notify(
-      "KeyCoach export failed: " .. tostring(problem.message or problem.code),
-      vim.log.levels.ERROR,
+      problem and "KeyCoach could not read its data." or "No KeyCoach evidence to export yet.",
+      vim.log.levels.WARN,
       {
         title = "KeyCoach",
       }
     )
     return
   end
+  local json = vim.json.encode(checkpoint)
   local expanded = vim.fn.expand(path)
   pcall(vim.fn.mkdir, vim.fn.fnamemodify(expanded, ":h"), "p")
   local file = io.open(expanded, "wb")
@@ -746,9 +770,16 @@ local function write_export(path)
     )
     return
   end
-  file:write(json)
-  file:close()
-  vim.notify("KeyCoach data exported to " .. path, vim.log.levels.INFO, { title = "KeyCoach" })
+  local wrote = file:write(json)
+  if not file:close() or not wrote then
+    vim.notify("KeyCoach could not finish exporting the data.", vim.log.levels.ERROR)
+    return
+  end
+  vim.notify(
+    "KeyCoach data exported to " .. vim.fn.fnamemodify(expanded, ":~"),
+    vim.log.levels.INFO,
+    { title = "KeyCoach" }
+  )
 end
 
 function M.data_export(path)
@@ -803,7 +834,7 @@ local function data_menu()
     "Inspect",
     "Export",
     "Restore an exclusion",
-    "Delete everything",
+    "Delete evidence",
   }, { prompt = "KeyCoach data" }, function(choice)
     if choice == "Inspect" then
       M.data_inspect()
@@ -811,7 +842,7 @@ local function data_menu()
       M.data_export()
     elseif choice == "Restore an exclusion" then
       M.data_restore()
-    elseif choice == "Delete everything" then
+    elseif choice == "Delete evidence" then
       M.clear()
     end
   end)
@@ -836,6 +867,9 @@ end
 
 function M.setup(options)
   options = options or {}
+  store = require("keycoach.store")
+  stop_tracking()
+  vim.g.loaded_keycoach = true
   state.options = options
 
   local data_dir = options.data_dir
@@ -861,10 +895,10 @@ function M.setup(options)
     state.wall_anchor_hrtime = monotonic_ms()
   end
 
-  local checkpoint, checkpoint_problem = store.load(state.state_path)
+  local checkpoint, checkpoint_problem = load_checkpoint()
   if checkpoint_problem then
     vim.notify(
-      "KeyCoach could not read its data: " .. tostring(checkpoint_problem.message),
+      "KeyCoach could not read its data. Repair the checkpoint or use :KeyCoachClear.",
       vim.log.levels.WARN,
       { title = "KeyCoach" }
     )
@@ -876,16 +910,13 @@ function M.setup(options)
   state.feedback = {}
   state.feedback_seq = 0
   state.session = 0
-  state.session_initialized = false
   state.last_observation_ms = nil
   state.last_cycle_ms = nil
   state.active_model = nil
+  state.mapping_labels = {}
 
   local settings = load_settings()
   local stored_refusal = settings.consent == false
-  if type(settings.consent) == "boolean" then
-    state.consent = settings.consent
-  end
   if type(settings.mapping_file) == "string" and not state.mapping_file then
     state.mapping_file = settings.mapping_file
   end
@@ -894,7 +925,7 @@ function M.setup(options)
   end
 
   warn_mapping_file_problems(state.mapping_file)
-  if state.consent == true then
+  if not stored_refusal then
     load_mapping_file()
   end
 
@@ -907,7 +938,6 @@ function M.setup(options)
     return M
   end
 
-  local fresh_install = settings.consent == nil
   state.consent = true
   state.tracking = "tracking"
   save_settings()
@@ -965,7 +995,7 @@ end
 function M.open()
   if state.tracking ~= "tracking" and state.tracking ~= "paused" then
     vim.notify(
-      "KeyCoach is paused or disabled. :KeyCoachEnable to turn it on.",
+      "KeyCoach is disabled. Run :KeyCoachEnable to turn it on.",
       vim.log.levels.INFO,
       { title = "KeyCoach" }
     )
@@ -978,6 +1008,9 @@ function M.open()
 
   local model = {
     tracking = state.tracking,
+    action_label = function(action)
+      return require("keycoach.format").action_label(action, state.mapping_labels)
+    end,
     recommendations = state.recommendations or {},
     refresh = function()
       if state.tracking == "tracking" then
@@ -991,11 +1024,13 @@ function M.open()
     on_apply = function(recommendation)
       local _, problem = M.apply(recommendation)
       if problem and problem.code ~= "declined" then
-        vim.notify(
-          "KeyCoach: " .. tostring(problem.message or problem.code),
-          vim.log.levels.WARN,
-          { title = "KeyCoach" }
-        )
+        local reason = problem.message or "Could not apply the recommendation."
+        if problem.code == "invalid_lua" then
+          reason = "Invalid Lua in " .. mapping_error(reason)
+        elseif problem.path == state.mapping_file then
+          reason = mapping_error(reason)
+        end
+        vim.notify("KeyCoach: " .. reason, vim.log.levels.WARN, { title = "KeyCoach" })
       end
       refresh_active_dashboard()
     end,
@@ -1004,18 +1039,14 @@ function M.open()
     end,
   }
   state.active_model = model
-  return dashboard.open(model)
+  return require("keycoach.dashboard").open(model)
 end
 
 function M.open_mappings()
   if type(state.mapping_file) ~= "string" or state.mapping_file == "" then
-    vim.notify(
-      "No KeyCoach mappings file configured. Run :KeyCoach to set one.",
-      vim.log.levels.WARN,
-      {
-        title = "KeyCoach",
-      }
-    )
+    vim.notify("Set mapping_file in KeyCoach setup().", vim.log.levels.WARN, {
+      title = "KeyCoach",
+    })
     return nil
   end
   vim.cmd("edit " .. vim.fn.fnameescape(state.mapping_file))
@@ -1025,16 +1056,16 @@ function M.undo(lhs)
   if type(state.mapping_file) ~= "string" or state.mapping_file == "" then
     return nil, { code = "no_mapping_file", message = "No KeyCoach mappings file configured." }
   end
-  local result, remove_problem = appender.remove(state.mapping_file, lhs)
+  local result, remove_problem = require("keycoach.appender").remove(state.mapping_file, lhs)
   if remove_problem then
     return nil, remove_problem
   end
 
-  if type(lhs) == "string" and lhs ~= "" and type(state.checkpoint) == "table" then
+  lhs = result.lhs
+  if type(state.checkpoint) == "table" then
     for pattern_id, entry in pairs(state.checkpoint.accepted or {}) do
       if entry.lhs == lhs then
         record_feedback("rejected_key", pattern_id, lhs)
-        state.checkpoint.accepted[pattern_id] = nil
         break
       end
     end
@@ -1047,7 +1078,8 @@ function M.undo(lhs)
 end
 
 function M.report()
-  return report.open(report.lines(state.checkpoint, now_ms()))
+  local report = require("keycoach.report")
+  return report.open(report.lines(state.checkpoint, now_ms(), state.mapping_labels))
 end
 
 function M.clear(options)
@@ -1059,7 +1091,9 @@ function M.clear(options)
     end
   end
 
-  local deleted, problem = store.delete(state.state_path)
+  local deleted, problem = store.with_lock(state.state_path, function()
+    return store.delete(state.state_path)
+  end)
   if not deleted or problem then
     return false
   end
@@ -1070,7 +1104,9 @@ function M.clear(options)
   state.pending = {}
   state.feedback = {}
   state.session = 0
-  state.session_initialized = false
+  if state.collector then
+    state.collector_options.session = next_session()
+  end
   state.last_observation_ms = nil
   state.last_cycle_ms = nil
 

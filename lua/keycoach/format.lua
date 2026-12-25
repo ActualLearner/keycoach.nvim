@@ -2,6 +2,10 @@ local M = {}
 
 local is_list = vim.islist or vim.tbl_islist
 
+function M.action_label(action, labels)
+  return labels and labels[action] or (action:match("^mapping:opaque_") and "Mapping" or action)
+end
+
 function M.recommendation_title(recommendation)
   if recommendation.kind == "existing_mapping" then
     return "Use existing mapping  " .. recommendation.mapping.lhs

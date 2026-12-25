@@ -117,6 +117,43 @@ local function repeated_motion(action_id, lhs)
 end
 
 describe("recommendation engine", function()
+  it("does not mix parameterized commands into bare command suggestions", function()
+    local observations = repeated_actions("command:edit")
+    for index = 2, #observations do
+      observations[index].bindable = false
+    end
+    local cycle = analysis_cycle(2000, observations)
+    eq({}, require("keycoach.engine").advance(nil, cycle).recommendations)
+    cycle.inventory.mappings = {
+      { mode = "n", lhs = "ge", action_id = "command:edit", buffer = false },
+    }
+    eq({}, require("keycoach.engine").advance(nil, cycle).recommendations)
+  end)
+
+  it("expires session tails along with their last observation", function()
+    local engine = require("keycoach.engine")
+    local initial = engine.advance(nil, analysis_cycle(400000, repeated_motion("key:j", "j")))
+    local later = engine.advance(initial.checkpoint, analysis_cycle(31 * 86400000))
+    eq({}, later.checkpoint.session_tails)
+    eq({}, later.checkpoint.native_tails)
+    eq({}, later.checkpoint.details)
+    eq({}, later.checkpoint.seen_observations)
+    eq(1, #later.recommendations)
+  end)
+
+  it("does not advertise a buffer-only or shadowed mapping as global", function()
+    local cycle = analysis_cycle(2000, repeated_actions("command:Example"))
+    local mapping = { mode = "n", lhs = "gx", action_id = "command:Example", buffer = 42 }
+    cycle.inventory.mappings = { mapping }
+    local engine = require("keycoach.engine")
+    eq("mapping_candidate", engine.advance(nil, cycle).recommendations[1].kind)
+    mapping.buffer = false
+    cycle.inventory.mappings[2] = { mode = "n", lhs = "gx", action_id = "other", buffer = 42 }
+    eq("mapping_candidate", engine.advance(nil, cycle).recommendations[1].kind)
+    cycle.inventory.complete = false
+    eq({}, engine.advance(nil, cycle).recommendations)
+  end)
+
   it("creates an empty checkpoint from a valid analysis cycle", function()
     local engine = require("keycoach.engine")
 
@@ -696,6 +733,19 @@ describe("recommendation engine", function()
       engine.advance(nil, analysis_cycle(2000, repeated_actions("workspace.find_files")))
     return engine, transition, transition.recommendations[1]
   end
+
+  it("does not reopen a bare command acceptance for calls with arguments", function()
+    local engine = require("keycoach.engine")
+    local initial = engine.advance(nil, analysis_cycle(2000, repeated_actions("command:edit")))
+    local pattern = initial.recommendations[1].pattern_id
+    local calls = later_actions("command:edit", { 4, 5 }, 1, 4000)
+    for _, call in ipairs(calls) do
+      call.bindable = false
+    end
+    local cycle = analysis_cycle(5000, calls)
+    cycle.feedback = { feedback_item("accepted", pattern, 3000, "ge") }
+    eq({}, engine.advance(initial.checkpoint, cycle).recommendations)
+  end)
 
   it("suppresses a snoozed Workflow Pattern until time and stronger evidence return", function()
     local engine, transition, recommendation = triggered_transition()

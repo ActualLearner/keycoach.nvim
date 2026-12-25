@@ -448,7 +448,7 @@ local function validate_cycle(cycle)
   return validate_inventory(cycle.inventory)
 end
 
-local function validate_checkpoint(checkpoint)
+function M.validate_checkpoint(checkpoint)
   if checkpoint == nil then
     return nil
   end
@@ -554,11 +554,8 @@ local function action_key(observation)
   )
 end
 
-local function sequence_key(first, second)
-  return table.concat(
-    { first.mode, first.action_id, second.action_id, context_key(first.context) },
-    "|"
-  )
+local function sequence_key(mode, first, second, context)
+  return table.concat({ mode, first, second, context_key(context) }, "|")
 end
 
 local function native_action_key(observation)
@@ -704,6 +701,68 @@ local function feedback_fingerprint(item)
   }, "|")
 end
 
+function M.migrate_mapping_ids(checkpoint, description_id)
+  local replacements = {}
+  for _, aggregate in pairs(checkpoint.actions) do
+    local id = aggregate.action_id
+    local slug = id:match("^mapping:([%w_]+)$")
+    if slug and not (slug:match("^opaque_%x+$") and #slug == 23) then
+      replacements[id] = replacements[id] or description_id(slug)
+    end
+  end
+  if not next(replacements) then
+    return
+  end
+
+  local patterns = {}
+  local actions = {}
+  for _, aggregate in pairs(checkpoint.actions) do
+    local old = pattern_id(aggregate)
+    aggregate.action_id = replacements[aggregate.action_id] or aggregate.action_id
+    patterns[old] = pattern_id(aggregate)
+    actions[action_key(aggregate)] = aggregate
+  end
+  checkpoint.actions = actions
+
+  local sequences = {}
+  for _, pair in pairs(checkpoint.sequences) do
+    local old = sequence_pattern_id(pair)
+    for index, id in ipairs(pair.actions) do
+      pair.actions[index] = replacements[id] or id
+    end
+    patterns[old] = sequence_pattern_id(pair)
+    local key = sequence_key(pair.mode, pair.actions[1], pair.actions[2], pair.context)
+    sequences[key] = pair
+  end
+  checkpoint.sequences = sequences
+
+  for _, entries in ipairs({ checkpoint.suppressions, checkpoint.accepted }) do
+    for old, current in pairs(patterns) do
+      if current ~= old and entries[old] then
+        entries[current], entries[old] = entries[old], nil
+      end
+    end
+  end
+  for _, detail in ipairs(checkpoint.details) do
+    if replacements[detail.action_id] then
+      detail.action_id = replacements[detail.action_id]
+      checkpoint.seen_observations[detail.id] = observation_fingerprint(detail)
+    end
+  end
+  for _, tail in pairs(checkpoint.session_tails) do
+    tail.action_id = replacements[tail.action_id] or tail.action_id
+  end
+  for id, fingerprint in pairs(checkpoint.seen_feedback) do
+    if type(fingerprint) == "string" then
+      checkpoint.seen_feedback[id] = fingerprint:gsub("string:%d+:([^|]+)", function(value)
+        if patterns[value] then
+          return fingerprint_value(patterns[value])
+        end
+      end)
+    end
+  end
+end
+
 local function pattern_evidence(checkpoint, target_pattern_id)
   for _, collection in ipairs({ checkpoint.actions, checkpoint.native_actions }) do
     for _, aggregate in pairs(collection) do
@@ -753,6 +812,10 @@ local function apply_feedback(checkpoint, cycle)
             sessions_without_mapping = {},
           }
       elseif item.kind == "rejected_key" then
+        local accepted = checkpoint.accepted[item.pattern_id]
+        if accepted and accepted.lhs == item.lhs then
+          checkpoint.accepted[item.pattern_id] = nil
+        end
         suppression.rejected_keys = suppression.rejected_keys or {}
         suppression.rejected_keys[item.lhs] = true
         checkpoint.suppressions[item.pattern_id] = suppression
@@ -833,8 +896,25 @@ end
 local function find_existing_mapping(inventory, aggregate)
   local matches = {}
   for _, mapping in ipairs(inventory.mappings) do
-    if mode_covers(mapping.mode, aggregate.mode) and mapping.action_id == aggregate.action_id then
-      table.insert(matches, mapping)
+    if
+      not mapping.buffer
+      and mode_covers(mapping.mode, aggregate.mode)
+      and mapping.action_id == aggregate.action_id
+    then
+      local shadowed = false
+      for _, other in ipairs(inventory.mappings) do
+        if
+          other.buffer
+          and other.lhs == mapping.lhs
+          and mode_covers(other.mode, aggregate.mode)
+        then
+          shadowed = true
+          break
+        end
+      end
+      if not shadowed then
+        table.insert(matches, mapping)
+      end
     end
   end
   table.sort(matches, function(left, right)
@@ -1066,6 +1146,9 @@ local function recommendations_for_native_actions(checkpoint)
 end
 
 local function ranked_recommendations(checkpoint, inventory, now_ms)
+  if not inventory.complete then
+    return {}
+  end
   local candidates = recommendations_for_actions(checkpoint, inventory)
   for _, recommendation in ipairs(recommendations_for_native_actions(checkpoint)) do
     table.insert(candidates, recommendation)
@@ -1100,7 +1183,7 @@ function M.advance(previous, cycle)
     return nil, cycle_problem
   end
 
-  local checkpoint_problem = validate_checkpoint(previous)
+  local checkpoint_problem = M.validate_checkpoint(previous)
   if checkpoint_problem then
     return nil, checkpoint_problem
   end
@@ -1190,9 +1273,13 @@ function M.advance(previous, cycle)
         }
         checkpoint.actions[key] = aggregate
       end
-      aggregate.occurrences = aggregate.occurrences + 1
-      aggregate.total_cost = aggregate.total_cost + observation.cost
-      aggregate.sessions[tostring(observation.session)] = true
+      local counts = observation.source ~= "command" or observation.bindable
+      if counts then
+        aggregate.bindable = aggregate.bindable or observation.bindable
+        aggregate.occurrences = aggregate.occurrences + 1
+        aggregate.total_cost = aggregate.total_cost + observation.cost
+        aggregate.sessions[session_key] = true
+      end
       if observation.source == "mapping" then
         aggregate.mapping_uses = aggregate.mapping_uses + 1
       end
@@ -1204,7 +1291,7 @@ function M.advance(previous, cycle)
             entry.sessions_with_mapping[session_key] = true
           end
         end
-      else
+      elseif counts then
         local accepted_entry = checkpoint.accepted[pattern_id(aggregate)]
         if accepted_entry and not accepted_entry.adopted then
           accepted_entry.sessions_without_mapping = accepted_entry.sessions_without_mapping or {}
@@ -1225,7 +1312,12 @@ function M.advance(previous, cycle)
         and observation.bindable
         and previous_observation.bindable
       then
-        local key_for_sequence = sequence_key(previous_observation, observation)
+        local key_for_sequence = sequence_key(
+          observation.mode,
+          previous_observation.action_id,
+          observation.action_id,
+          observation.context
+        )
         local sequence = checkpoint.sequences[key_for_sequence]
         if not sequence then
           sequence = {
@@ -1277,6 +1369,12 @@ function M.advance(previous, cycle)
     end
     checkpoint.details = retained
     checkpoint.seen_observations = retained_seen
+    for session, tail in pairs(checkpoint.session_tails) do
+      if tail.at_ms < horizon then
+        checkpoint.session_tails[session] = nil
+        checkpoint.native_tails[session] = nil
+      end
+    end
   end
 
   local exclusions = {}

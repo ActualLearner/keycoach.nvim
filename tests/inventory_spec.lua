@@ -1,6 +1,30 @@
 local h = require("tests.harness")
 
 h.describe("Neovim mapping inventory", function()
+  h.it("does not widen select-only mappings to visual mode", function()
+    vim.keymap.set("s", "zx", "<Cmd>redraw<CR>")
+    local snapshot = require("keycoach.nvim.inventory").snapshot()
+    vim.keymap.del("s", "zx")
+    local modes = {}
+    for _, mapping in ipairs(snapshot.mappings) do
+      if mapping.lhs == "zx" then
+        table.insert(modes, mapping.mode)
+      end
+    end
+    h.eq({ "s" }, modes)
+  end)
+
+  h.it("does not turn arbitrary mapping descriptions into durable identities", function()
+    local snapshot = require("keycoach.nvim.inventory").snapshot({
+      modes = { "n" },
+      buffers = {},
+      get_keymap = function()
+        return { { lhs = "gx", desc = "Open private-project" } }
+      end,
+    })
+    h.matches("^mapping:opaque_", snapshot.mappings[1].action_id)
+  end)
+
   h.it("normalizes global and buffer mappings without exposing mapping bodies", function()
     local inventory = require("keycoach.nvim.inventory")
 

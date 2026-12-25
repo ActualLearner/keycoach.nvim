@@ -48,9 +48,9 @@ local function stub_collector()
   }
 end
 
-local function observations_for(action_id)
+local function observations_for(action_id, count)
   local observations = {}
-  for ordinal = 1, 10 do
+  for ordinal = 1, count or 10 do
     local session = math.floor((ordinal - 1) / 4) + 1
     observations[ordinal] = {
       id = string.format("%d:%d", session, ordinal),
@@ -69,6 +69,17 @@ local function observations_for(action_id)
         plugin_context = "none",
       },
     }
+  end
+  return observations
+end
+
+local function mapping_sequence(action_id)
+  local observations = observations_for("command:write", 12)
+  for index = 1, #observations, 2 do
+    local observation = observations[index]
+    observation.source = "mapping"
+    observation.action_id = action_id
+    observation.lhs = "gx"
   end
   return observations
 end
@@ -115,6 +126,362 @@ local function conflict_after_snapshot_inventory()
 end
 
 h.describe("KeyCoach public interface", function()
+  h.it("carries described mapping evidence and feedback forward from v1.0.2", function()
+    local engine = require("keycoach.engine")
+    local root = temporary_path("")
+    local cycle = {
+      now_ms = 2000,
+      inventory = empty_inventory().snapshot(),
+      observations = mapping_sequence("mapping:find_files"),
+      feedback = {},
+    }
+    local old = assert(engine.advance(nil, cycle))
+    local pattern = old.recommendations[1].pattern_id
+    cycle.observations = {}
+    cycle.feedback = {
+      { id = "ack", kind = "accepted", lhs = "gx", pattern_id = pattern, at_ms = 2000 },
+      { id = "later", kind = "snoozed", pattern_id = pattern, at_ms = 2000 },
+      { id = "hide", kind = "excluded", pattern_id = pattern, at_ms = 2000 },
+    }
+    local saved = assert(engine.advance(old.checkpoint, cycle)).checkpoint
+    assert(require("keycoach.store").save(root .. "checkpoint.json", saved))
+    vim.keymap.set("n", "gx", function() end, { desc = "Find files" })
+    local collector = stub_collector()
+    local keycoach = require("keycoach").setup({
+      data_dir = root,
+      collector = collector,
+      now_ms = function()
+        return 3000
+      end,
+    })
+    local action = collector.captured.resolve_mapping("gx", { mode = "n" }).action_id
+    vim.keymap.del("n", "gx")
+    local checkpoint = keycoach.inspect().checkpoint
+    cycle.observations = mapping_sequence(action)
+    cycle.feedback = {}
+    local current = assert(engine.advance(nil, cycle)).recommendations[1].pattern_id
+    h.truthy(checkpoint.suppressions[current] and checkpoint.suppressions[current].excluded)
+    h.eq(6, checkpoint.suppressions[current].snooze_evidence)
+    h.eq("gx", checkpoint.accepted[current].lhs)
+    h.eq(action, checkpoint.details[1].action_id)
+    keycoach.data_export(root .. "export.json")
+    h.falsy(read_file(root .. "export.json"):find("find_files", 1, true))
+    h.eq(0, #assert(keycoach.flush()).recommendations)
+    h.falsy(read_file(root .. "checkpoint.json"):find("find_files", 1, true))
+  end)
+
+  h.it("leaves corrupt aggregates untouched during mapping migration", function()
+    local path = temporary_path("broken.json")
+    local cycle =
+      { now_ms = 2000, observations = {}, inventory = empty_inventory().snapshot(), feedback = {} }
+    local checkpoint = assert(require("keycoach.engine").advance(nil, cycle)).checkpoint
+    checkpoint.actions.broken = false
+    assert(require("keycoach.store").save(path, checkpoint))
+    local original = read_file(path)
+    local keycoach = require("keycoach").setup({ state_path = path, collector = stub_collector() })
+    local _, problem = keycoach.flush()
+    h.eq("invalid_checkpoint", problem.code)
+    h.eq(original, read_file(path))
+  end)
+
+  h.it("names described mappings on dashboard cards and in the weekly report", function()
+    local collector = stub_collector()
+    vim.keymap.set("n", "gx", function() end, { desc = "Find files" })
+    local keycoach = require("keycoach").setup({
+      data_dir = temporary_path("ui"),
+      collector = collector,
+      now_ms = function()
+        return 3000
+      end,
+    })
+    local action = collector.captured.resolve_mapping("gx", { mode = "n" }).action_id
+    for _, observation in ipairs(mapping_sequence(action)) do
+      collector.captured.emit(observation)
+    end
+    local function text(window)
+      local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(window), 0, -1, false)
+      vim.api.nvim_win_close(window, true)
+      return table.concat(lines, "\n")
+    end
+    local dashboard = text(keycoach.open())
+    local report = text(keycoach.report())
+    vim.keymap.del("n", "gx")
+    for _, output in ipairs({ dashboard, report }) do
+      h.matches("Find files", output)
+      h.falsy(output:find("opaque_", 1, true))
+    end
+  end)
+
+  h.it("names broken mappings, confirms enable and shows the undone line", function()
+    local path = temporary_path("mappings.lua")
+    local line =
+      'vim.keymap.set("n", "gx", "<Cmd>redraw<CR>", { desc = "KeyCoach: command:redraw" })'
+    vim.fn.writefile({ 'error("mapping setup failed")' }, path)
+    local notify, messages = vim.notify, {}
+    vim.notify = function(message)
+      table.insert(messages, message)
+    end
+    require("keycoach").setup({
+      enabled = false,
+      data_dir = temporary_path("messages"),
+      mapping_file = path,
+      collector = stub_collector(),
+    })
+    vim.cmd("KeyCoachEnable")
+    vim.fn.writefile({ line }, path)
+    vim.cmd("KeyCoachUndo")
+    vim.cmd("KeyCoachUndo")
+    vim.notify = notify
+    h.truthy(messages[1]:find(vim.fn.fnamemodify(path, ":~"), 1, true))
+    h.matches("mapping setup failed", messages[1])
+    h.eq("KC on", messages[2])
+    h.truthy(messages[3]:find(line, 1, true))
+    h.matches("no KeyCoach mapping found", messages[4])
+  end)
+
+  h.it("confirms the append destination and explains invalid Lua in the dashboard", function()
+    local path, collector = temporary_path("broken.lua"), stub_collector()
+    local keycoach = require("keycoach").setup({
+      data_dir = temporary_path("dashboard"),
+      mapping_file = path,
+      collector = collector,
+      inventory = empty_inventory(),
+    })
+    for _, observation in ipairs(observations_for("command:Example")) do
+      collector.captured.emit(observation)
+    end
+    local window = keycoach.open()
+    vim.fn.writefile({ "local =" }, path)
+    local notify, confirm = vim.notify, vim.fn.confirm
+    local warning, prompt
+    vim.notify = function(message)
+      warning = message
+    end
+    vim.fn.confirm = function(message)
+      prompt = message
+      return 1
+    end
+    vim.fn.maparg("<CR>", "n", false, true).callback()
+    vim.notify, vim.fn.confirm = notify, confirm
+    vim.api.nvim_win_close(window, true)
+    h.truthy(prompt:find(vim.fn.fnamemodify(path, ":~"), 1, true), prompt)
+    h.matches("Lua", warning)
+    h.falsy(warning:find("invalid_lua", 1, true))
+  end)
+
+  h.it("activates a new mapping without replaying hand-written configuration", function()
+    package.loaded.keycoach = nil
+    local keycoach = require("keycoach")
+    local root = temporary_path("")
+    local path = root .. "mappings.lua"
+    vim.fn.writefile({ '{"consent":true}' }, root .. "settings.json")
+    vim.fn.writefile({ "vim.g.keycoach_runs = vim.g.keycoach_runs + 1" }, path)
+    vim.g.keycoach_runs = 0
+    local collector = stub_collector()
+    keycoach.setup({ data_dir = root, mapping_file = path, collector = collector })
+    for _, observation in ipairs(observations_for("command:Example")) do
+      collector.captured.emit(observation)
+    end
+    local card = assert(keycoach.flush()).recommendations[1]
+    assert(keycoach.apply(card, { confirmed = true }))
+    h.truthy(vim.fn.maparg(card.mapping.lhs, "n") ~= "")
+    vim.keymap.del("n", card.mapping.lhs)
+    h.eq(1, vim.g.keycoach_runs)
+    vim.g.keycoach_runs = nil
+  end)
+
+  h.it("leaves incompatible checkpoints untouched until explicitly cleared", function()
+    package.loaded.keycoach = nil
+    local keycoach = require("keycoach")
+    local path = temporary_path("old.json")
+    local old = '{"version":0,"last_session":"old"}'
+    vim.fn.writefile({ old }, path)
+    keycoach.setup({ state_path = path, collector = stub_collector() })
+    local _, problem = keycoach.flush()
+    h.eq("invalid_checkpoint", problem.code)
+    h.eq(old .. "\n", read_file(path))
+    h.truthy(keycoach.clear({ confirmed = true }))
+    h.truthy(keycoach.flush())
+  end)
+
+  h.it("closes the inspector without closing the editing window", function()
+    package.loaded["keycoach"] = nil
+    local keycoach = require("keycoach")
+    keycoach.setup({ enabled = false, data_dir = temporary_path("inspect") })
+    local original = vim.api.nvim_get_current_buf()
+    local window = vim.api.nvim_get_current_win()
+    keycoach.data_inspect()
+    local scratch = vim.api.nvim_get_current_buf()
+    vim.fn.maparg("q", "n", false, true).callback()
+    h.eq(window, vim.api.nvim_get_current_win())
+    h.eq(original, vim.api.nvim_get_current_buf())
+    h.falsy(vim.api.nvim_buf_is_valid(scratch))
+  end)
+
+  h.it("does not truncate the export destination before the first checkpoint", function()
+    package.loaded["keycoach"] = nil
+    local keycoach = require("keycoach")
+    keycoach.setup({ enabled = false, data_dir = temporary_path("empty") })
+    local destination = temporary_path("existing.json")
+    vim.fn.writefile({ "{}" }, destination)
+    keycoach.data_export(destination)
+    h.eq("{}\n", read_file(destination))
+  end)
+
+  h.it("fits a resized dashboard and ignores refresh after close", function()
+    local columns, lines = vim.o.columns, vim.o.lines
+    local model = {}
+    local window = require("keycoach.dashboard").open(model)
+    local buffer = vim.api.nvim_win_get_buf(window)
+    vim.o.columns, vim.o.lines = 24, 9
+    vim.api.nvim_exec_autocmds("VimResized", {})
+    local config = vim.api.nvim_win_get_config(window)
+    vim.api.nvim_win_close(window, true)
+    vim.o.columns, vim.o.lines = columns, lines
+    h.truthy(config.width + 2 <= 24 and config.height + 2 <= 9 - vim.o.cmdheight)
+    h.falsy(vim.api.nvim_buf_is_valid(buffer))
+    model.render()
+  end)
+
+  h.it("keeps explicit opt-out across reconfiguration and plugin startup", function()
+    package.loaded["keycoach"] = nil
+    local keycoach = require("keycoach")
+    local collector = stub_collector()
+    local root = temporary_path("setup")
+    keycoach.setup({ data_dir = root, collector = collector })
+    keycoach.setup({ data_dir = root, enabled = false })
+    dofile("plugin/keycoach.lua")
+    h.eq("disabled", keycoach.status().tracking)
+    h.truthy(collector.captured.stopped)
+  end)
+
+  h.it("keeps both sides of an unflushed pause and the first key after idle", function()
+    package.loaded["keycoach"] = nil
+    local keycoach = require("keycoach")
+    local current = 1000
+    local hooks = h.fake_hooks()
+    keycoach.setup({
+      data_dir = temporary_path("sessions"),
+      inventory = empty_inventory(),
+      collector = {
+        start = function(options)
+          return require("keycoach.nvim.collector").start(options, hooks)
+        end,
+      },
+      now_ms = function()
+        return current
+      end,
+    })
+    hooks.key_callback("j", "j")
+    keycoach.pause()
+    keycoach.resume()
+    hooks.key_callback("k", "k")
+    current = current + 31 * 60000
+    hooks.key_callback("w", "w")
+    hooks.key_callback("e", "e")
+    local transition, problem = keycoach.flush()
+    h.eq(nil, problem)
+    local details = transition.checkpoint.details
+    h.eq(4, #details)
+    h.truthy(details[3].session > details[2].session)
+    h.eq(details[3].session, details[4].session)
+    assert(keycoach.clear({ confirmed = true }))
+    hooks.key_callback("w", "w")
+    current = current + 31 * 60000
+    hooks.key_callback("e", "e")
+    local fresh = assert(keycoach.flush()).checkpoint.details
+    h.truthy(fresh[2].session > fresh[1].session)
+  end)
+
+  h.it("retries pending evidence after a failed checkpoint write", function()
+    package.loaded["keycoach"] = nil
+    local keycoach = require("keycoach")
+    local collector = stub_collector()
+    keycoach.setup({
+      data_dir = temporary_path("retry"),
+      collector = collector,
+      now_ms = function()
+        return 1000
+      end,
+    })
+    collector.captured.emit(observations_for("command:Example")[1])
+    local store = require("keycoach.store")
+    local save = store.save
+    store.save = function()
+      return nil, { code = "write_failed" }
+    end
+    local _, problem = keycoach.flush()
+    store.save = save
+    h.eq("write_failed", problem.code)
+    h.eq(1, keycoach.status().pending_count)
+    h.eq(1, #keycoach.flush().checkpoint.details)
+  end)
+
+  h.it("does not replace truncated data or enable tracking with unreadable settings", function()
+    package.loaded["keycoach"] = nil
+    local keycoach = require("keycoach")
+    local root = temporary_path("")
+    local checkpoint = root .. "checkpoint.json"
+    vim.fn.writefile({ '{"version":' }, checkpoint)
+    keycoach.setup({ data_dir = root, collector = stub_collector() })
+    keycoach.flush(true)
+    h.eq('{"version":\n', read_file(checkpoint))
+    vim.fn.writefile({ '{"consent":' }, root .. "settings.json")
+    keycoach.setup({ data_dir = root, collector = stub_collector() })
+    h.eq("disabled", keycoach.status().tracking)
+    h.eq('{"consent":\n', read_file(root .. "settings.json"))
+  end)
+
+  h.it("preserves interleaved writers with colliding sessions and different clocks", function()
+    local root = temporary_path("shared")
+    local function instance(now)
+      package.loaded["keycoach"] = nil
+      local keycoach = require("keycoach")
+      local collector = stub_collector()
+      keycoach.setup({
+        data_dir = root,
+        collector = collector,
+        inventory = empty_inventory(),
+        now_ms = function()
+          return now
+        end,
+      })
+      collector.captured.emit(observations_for("command:Example")[1])
+      return keycoach
+    end
+    local first, second = instance(3000), instance(2000)
+    assert(first.flush())
+    assert(second.flush())
+    local merged = assert(first.flush(true)).checkpoint
+    h.eq(2, #merged.details)
+    h.eq(2, merged.last_session)
+    h.eq(3000, merged.last_now_ms)
+    assert(second.clear({ confirmed = true }))
+    h.eq({}, first.flush(true).checkpoint.details)
+  end)
+
+  h.it("undo without an lhs retires the matching acceptance", function()
+    package.loaded["keycoach"] = nil
+    local keycoach = require("keycoach")
+    local collector = stub_collector()
+    keycoach.setup({
+      data_dir = temporary_path("data"),
+      mapping_file = temporary_path("mappings.lua"),
+      inventory = empty_inventory(),
+      collector = collector,
+    })
+    for _, observation in ipairs(observations_for("command:Example")) do
+      collector.captured.emit(observation)
+    end
+    local card = keycoach.flush().recommendations[1]
+    assert(keycoach.apply(card, { confirmed = true }))
+    assert(keycoach.undo())
+    vim.keymap.del("n", card.mapping.lhs)
+    local checkpoint = keycoach.inspect().checkpoint
+    h.eq(nil, checkpoint.accepted[card.pattern_id])
+    h.truthy(checkpoint.suppressions[card.pattern_id].rejected_keys[card.mapping.lhs])
+  end)
+
   h.it("reports disabled tracking when setup opts out", function()
     package.loaded["keycoach"] = nil
 
@@ -198,6 +565,7 @@ h.describe("KeyCoach public interface", function()
     for _, notification in ipairs(notifications) do
       if
         notification.level == vim.log.levels.WARN
+        and notification.message:find("/tmp", 1, true)
         and notification.message:find(".lua", 1, true)
         and notification.message:find("Applying recommendations will fail", 1, true)
       then
@@ -633,8 +1001,9 @@ h.describe("KeyCoach public interface", function()
       context = { filetype = "lua", buffer_kind = "file", plugin_context = "none" },
     })
 
-    h.eq(2, collector.captured.session)
     h.eq(2, keycoach.status().pending_count)
+    local transition = assert(keycoach.flush())
+    h.eq(2, transition.checkpoint.details[2].session)
   end)
 
   h.it("allocates a fresh session when resuming after the session was persisted", function()

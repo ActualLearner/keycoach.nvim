@@ -55,7 +55,7 @@ local function problem(code, message, path)
 end
 
 local function quote(value)
-  return string.format("%q", value)
+  return (string.format("%q", value):gsub("\\\n", "\\n"))
 end
 
 local function normalize_mode(mode)
@@ -221,8 +221,12 @@ local function expand_leader(lhs, inventory)
   end
 
   return lhs
-    :gsub("<[Ll][Ee][Aa][Dd][Ee][Rr]>", leader)
-    :gsub("<[Ll][Oo][Cc][Aa][Ll][Ll][Ee][Aa][Dd][Ee][Rr]>", localleader)
+    :gsub("<[Ll][Ee][Aa][Dd][Ee][Rr]>", function()
+      return leader
+    end)
+    :gsub("<[Ll][Oo][Cc][Aa][Ll][Ll][Ee][Aa][Dd][Ee][Rr]>", function()
+      return localleader
+    end)
 end
 
 local function canonical_lhs(lhs, inventory)
@@ -405,6 +409,18 @@ function M.append(path, candidate, options)
   }, nil
 end
 
+local function generated_lhs(line)
+  local quoted = line:match(
+    '^%s*vim%.keymap%.set%("[nvxso]", (".-"), "<Cmd>([%w_]+)<CR>", { desc = "KeyCoach: command:%2" }%)%s*$'
+  )
+  if quoted then
+    local lhs = quoted:sub(2, -2):gsub('\\(["\\])', "%1")
+    if quote(lhs) == quoted then
+      return lhs
+    end
+  end
+end
+
 function M.remove(path, lhs)
   if type(path) ~= "string" or path == "" or path:find("\0", 1, true) then
     return nil, problem("unsafe_target", "mappings path must name a .lua file", path)
@@ -423,15 +439,13 @@ function M.remove(path, lhs)
     table.insert(lines, line)
   end
 
-  local quoted_lhs = type(lhs) == "string" and lhs ~= "" and quote(lhs) or nil
   local matched_index
+  local matched_lhs
   for index = #lines, 1, -1 do
-    local line = lines[index]
-    local is_ours = line:find("^%s*vim%.keymap%.set%(", 1, false) ~= nil
-      and line:find("KeyCoach:", 1, true) ~= nil
-      and (quoted_lhs == nil or line:find(quoted_lhs, 1, true) ~= nil)
-    if is_ours then
+    local candidate = generated_lhs(lines[index])
+    if candidate and (not lhs or lhs == "" or lhs == candidate) then
       matched_index = index
+      matched_lhs = candidate
       break
     end
   end
@@ -443,6 +457,10 @@ function M.remove(path, lhs)
   local removed = lines[matched_index]
   local commented = "-- [keycoach undone] " .. removed
   lines[matched_index] = commented
+  local updated = table.concat(lines, "\n")
+  if not loadstring(updated, "@" .. path) then
+    return nil, problem("invalid_lua", "undo would leave invalid Lua", path)
+  end
 
   local parent = vim.fn.fnamemodify(path, ":h")
   if vim.fn.isdirectory(parent) == 0 then
@@ -452,7 +470,7 @@ function M.remove(path, lhs)
   if not file then
     return nil, problem("remove_failed", open_message or "could not rewrite mappings file", path)
   end
-  local wrote, write_message = file:write(table.concat(lines, "\n") .. "\n")
+  local wrote, write_message = file:write(updated)
   local closed, close_message = file:close()
   if not wrote or not closed then
     return nil,
@@ -464,9 +482,10 @@ function M.remove(path, lhs)
   end
 
   return {
+    lhs = matched_lhs,
     line = removed,
     commented = commented,
-    bytes_written = #table.concat(lines, "\n"),
+    bytes_written = #updated,
   },
     nil
 end

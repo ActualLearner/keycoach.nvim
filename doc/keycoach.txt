@@ -6,7 +6,8 @@ KeyCoach                                                        *keycoach*
 KeyCoach is a local-first workflow coach for experienced Neovim users. It
 observes privacy-safe editor actions, finds recurring inefficient patterns,
 and recommends an existing mapping or a conflict-free mapping you can add to
-your own config.
+your own config. For example, repeatedly typing :nohlsearch or :bprevious
+across sessions can lead to a shortcut suggestion.
 
 KeyCoach stays quiet while you edit: recommendations appear only in the
 dashboard you open yourself, and only for patterns with evidence across
@@ -29,7 +30,7 @@ CONTENTS                                        *keycoach-contents*
 
 Requirements:
   - Neovim 0.10 or newer
-  - A user-selected Lua file where accepted mappings may be appended
+  - A writable Lua file for applying suggestions (created as needed)
 
 KeyCoach uses public Neovim APIs and has no dependency on a specific
 distribution or plugin manager.
@@ -55,13 +56,13 @@ packer.nvim: >
 vim-plug: >
   Plug 'ActualLearner/keycoach.nvim'
 <
-A bare spec is enough: the plugin auto-setups with defaults and starts
+A bare spec is enough: the plugin loads with defaults and starts
 tracking immediately. Pass options to setup() only to override defaults.
 
 KeyCoach loads the mappings file itself. An applied mapping is active
 immediately and on every later start; you never wire the file into your
 config by hand.
-<
+
 ==============================================================================
 2. Setup and first run                              *keycoach-setup*
 
@@ -72,16 +73,16 @@ stdpath("config") .. "/lua/keycoach_mappings.lua" and is loaded by
 KeyCoach itself; you never wire it into your config by hand.
 
 To opt out, pass enabled = false to setup() or run :KeyCoachPause.
-A stored consent refusal (settings.json with "consent": false) keeps
-KeyCoach disabled until :KeyCoachEnable. All locally stored data can be
-deleted at any time with :KeyCoachClear or :KeyCoachData.
+A saved opt-out (settings.json with "consent": false) keeps KeyCoach
+disabled until :KeyCoachEnable. There is no first-run prompt. Use
+:checkhealth keycoach to check permissions and current tracking status.
 
 ==============================================================================
 3. Commands                                         *keycoach-commands*
 
 :KeyCoach         Open ranked recommendations.
 
-:KeyCoachEnable   Turn tracking on (also clears a stored consent refusal).
+:KeyCoachEnable   Turn tracking on (also clears a saved opt-out).
 
 :KeyCoachPause    Pause observation immediately. Existing evidence and
                   recommendations are kept.
@@ -96,8 +97,7 @@ deleted at any time with :KeyCoachClear or :KeyCoachData.
 :KeyCoachUndo [lhs]
                 Comment out the most recent KeyCoach-added mapping, or the
                 one for [lhs] if given. The line stays visible in your
-                mappings file as a comment; restart or re-source your
-                config to release the key.
+                mappings file as a comment. Restart Neovim to release the key.
 
 :KeyCoachReport  Show a weekly report of observed actions, adopted
                  mappings, and exclusions.
@@ -105,8 +105,8 @@ deleted at any time with :KeyCoachClear or :KeyCoachData.
 :KeyCoachData     Inspect, export, restore an exclusion, or delete local
                   data (see |keycoach-data|).
 
-:KeyCoachClear    Delete locally stored observations after confirmation.
-                  Consent and the mappings-file setting are kept.
+:KeyCoachClear    Delete evidence and feedback after confirmation. Settings,
+                  mappings and current tracking status are kept.
 
 ==============================================================================
 4. Dashboard                                       *keycoach-dashboard*
@@ -130,8 +130,8 @@ The recommendation types are:
     pattern (for example 5j instead of jjjjj).
 
 Keys in the dashboard:
-  <CR>  Apply a mapping candidate, or acknowledge an existing mapping or
-        native action.
+  <CR>  Confirm and apply a command mapping, or acknowledge an existing
+        mapping, native action or sequence suggestion.
   o     Open the per-recommendation menu (also <Tab>).
   r     Refresh the dashboard.
   q     Close the dashboard (also <Esc>).
@@ -147,9 +147,8 @@ The per-recommendation menu offers:
 
 Applying a mapping candidate rechecks the live mapping inventory before
 writing. Accepted mappings are appended as readable vim.keymap.set(...)
-statements; KeyCoach never rewrites or removes existing configuration.
-After the first apply, activate the file by requiring it from your config
-(see |keycoach-installation|).
+statements. KeyCoach activates the new mapping immediately and loads the
+file at startup. Only :KeyCoachUndo edits an existing line.
 
 An accepted recommendation leaves the list. Later sessions determine
 adoption: once the mapping shows up in normal work across enough sessions,
@@ -180,22 +179,23 @@ For lualine.nvim: >
 ==============================================================================
 6. Privacy and capture boundary                    *keycoach-privacy*
 
-All analysis happens locally. KeyCoach never persists inserted text, command
-or search arguments, clipboard data, file contents, paths, or project
-names.
+All analysis happens locally. Observations never contain inserted text,
+command or search arguments, register contents, file contents, paths or
+project names.
 
-Exact keys are eligible for observation only in Normal, Visual, Select, and
-Operator-pending modes. Content-bearing modes are reduced immediately to
-safe action categories and counts:
+Exact keys are eligible for observation only in Normal, Visual and
+Operator-pending modes. Select-mode replacement input is skipped.
   - Insert, Replace, Search, and Command-line modes are recorded only as
     counts and categories.
-  - Mouse buttons, scrolling, mode changes, and command identities (without
-    arguments) may be observed.
+  - Mouse buttons, scrolling and command identities may be observed.
+    Commands with arguments or a bang do not count toward shortcut
+    suggestions. The weekly report can still show the command name, but
+    KeyCoach discards the arguments.
   - Terminal and prompt buffers are never observed in detail.
 
-Detailed normalized observations expire after the configured retention
-period (default 30 days, see |keycoach-configuration|); compact aggregate
-evidence may remain.
+Detailed observations include timestamps, order, mode, filetype and buffer
+kind. They expire after the configured retention period (default 30 days,
+see |keycoach-configuration|); compact aggregate evidence may remain.
 
 Exclusions are explicit and reversible. A snoozed recommendation returns
 only when recurrence since the snooze exceeds the evidence that originally
@@ -206,7 +206,7 @@ triggered it.
 
 Local state lives beneath stdpath("data")/keycoach/:
 
-  settings.json    Consent and the mappings-file setting.
+  settings.json    Tracking preference and the mappings file location.
   checkpoint.json  The evidence checkpoint: observations, aggregates,
                    suppressions, and accepted mappings.
 
@@ -217,10 +217,10 @@ Local state lives beneath stdpath("data")/keycoach/:
   Export                Write the checkpoint JSON to a path you choose
                         (default ~/keycoach-export.json).
   Restore an exclusion  Pick an excluded workflow pattern to un-exclude.
-  Delete everything     Delete the evidence checkpoint. Consent and
-                        settings survive.
+  Delete evidence       Delete the checkpoint, including feedback.
+                        Settings and applied mappings survive.
 
-:KeyCoachClear is the same delete action and never revokes consent.
+:KeyCoachClear is the same action. Tracking continues unless paused or disabled.
 
 ==============================================================================
 8. Configuration                                   *keycoach-configuration*
@@ -232,7 +232,7 @@ mapping_file  (string) Path of the Lua file accepted candidates are
               stdpath("config") .. "/lua/keycoach_mappings.lua".
 
 enabled       (boolean|nil, default nil) nil tracks by default (honoring
-              a stored consent refusal); false disables tracking.
+              a saved opt-out); false starts tracking disabled.
 
 retention_days  (number, default 30) Detailed normalized observations
               expire after this many days.

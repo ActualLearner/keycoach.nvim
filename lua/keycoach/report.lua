@@ -1,8 +1,9 @@
 local M = {}
+local format = require("keycoach.format")
 
 local WEEK_MS = 7 * 86400000
 
-M.lines = function(checkpoint, now_ms)
+M.lines = function(checkpoint, now_ms, labels)
   checkpoint = checkpoint or {}
   local details = checkpoint.details or {}
   local horizon = (now_ms or 0) - WEEK_MS
@@ -36,7 +37,8 @@ M.lines = function(checkpoint, now_ms)
   end)
   lines[#lines + 1] = "Top actions:"
   for index = 1, math.min(5, #top) do
-    lines[#lines + 1] = string.format("  %d. %s - %d", index, top[index], counts[top[index]])
+    local label = format.action_label(top[index], labels)
+    lines[#lines + 1] = string.format("  %d. %s - %d", index, label, counts[top[index]])
   end
   if #top == 0 then
     lines[#lines + 1] = "  nothing observed yet"
@@ -53,8 +55,7 @@ M.lines = function(checkpoint, now_ms)
       adopted = adopted + 1
     end
   end
-  lines[#lines + 1] =
-    string.format("Applied mappings: %d (%d still in regular use)", accepted, adopted)
+  lines[#lines + 1] = string.format("Accepted recommendations: %d (%d adopted)", accepted, adopted)
 
   local excluded = 0
   for _, suppression in pairs(checkpoint.suppressions or {}) do

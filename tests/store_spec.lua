@@ -7,6 +7,51 @@ local function temporary_path(name)
 end
 
 h.describe("checkpoint store", function()
+  h.it("recovers stale locks without releasing a competing writer's lock", function()
+    local store = require("keycoach.store")
+    local uv = vim.uv or vim.loop
+    local path = temporary_path("shared.json")
+    local lock = path .. ".lock"
+    vim.fn.writefile({}, lock)
+    local function attempt()
+      return store.with_lock(path, function()
+        return true
+      end)
+    end
+    local function expire()
+      local old = os.time() - 11
+      assert(uv.fs_utime(lock, old, old))
+    end
+    local function hold()
+      return store.with_lock(path, function()
+        coroutine.yield("held")
+        return true
+      end)
+    end
+    h.falsy(attempt())
+    expire()
+    local first = coroutine.wrap(hold)
+    h.eq("held", (first()))
+    expire()
+    local second = coroutine.wrap(hold)
+    local stat = uv.fs_lstat
+    uv.fs_lstat = function(name)
+      local snapshot = stat(name)
+      coroutine.yield("inspected")
+      return snapshot
+    end
+    local contender = coroutine.wrap(attempt)
+    local paused = contender()
+    uv.fs_lstat = stat
+    h.eq("inspected", paused)
+    h.eq("held", (second()))
+    h.falsy((contender()))
+    h.truthy(first())
+    h.falsy(attempt())
+    h.truthy(second())
+    h.truthy(attempt())
+  end)
+
   h.it("treats a missing checkpoint as empty state", function()
     local store = require("keycoach.store")
 

@@ -71,6 +71,29 @@ local function fresh_setup(hooks, options)
 end
 
 h.describe("wired plugin smoke", function()
+  h.it("resolves only effective mappings and records the symbolic leader for adoption", function()
+    local hooks = fake_hooks()
+    local collector = wired_collector(hooks)
+    local buffer = vim.api.nvim_get_current_buf()
+    vim.keymap.set("n", "<leader>tt", "<Cmd>GlobalExample<CR>")
+    vim.keymap.set("n", "<leader>tt", "<Cmd>LocalExample<CR>", { buffer = buffer })
+    local keycoach = fresh_setup(hooks, {
+      state_path = temporary_path("effective/state.json"),
+      collector = collector,
+    })
+    hooks.context_value.buffer = buffer
+    hooks.key_callback("<Cmd>", "<Bslash>tt")
+    hooks.context_value.buffer = buffer + 1
+    hooks.key_callback("<Cmd>", "<Bslash>tt")
+    local details = assert(keycoach.flush()).checkpoint.details
+    vim.keymap.del("n", "<leader>tt", { buffer = buffer })
+    vim.keymap.del("n", "<leader>tt")
+    h.eq("command:LocalExample", details[1].action_id)
+    h.eq("command:GlobalExample", details[2].action_id)
+    h.eq("<leader>tt", details[2].lhs)
+    h.eq(nil, details[1].context.buffer)
+  end)
+
   h.it(
     "installs fresh, tracks by default, and records an executed command through the real collector",
     function()
